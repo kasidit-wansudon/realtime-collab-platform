@@ -14,8 +14,9 @@ import (
 )
 
 // attempts limits how often somebody may try to sign in, to sign up, to use a recovery
-// code, or to give the current password again. A limit is a number of attempts at once and then one per interval, so
-// nobody ever waits longer than one interval for the next attempt.
+// code, or to give the current password again. A limit is a number of attempts at once
+// and then one per interval, so nobody ever waits longer than one interval for the next
+// attempt.
 //
 // Only wrong passwords count for signing in. The account limit stops guessing from
 // many addresses. Alone it would let strangers keep the owner out, so a browser that

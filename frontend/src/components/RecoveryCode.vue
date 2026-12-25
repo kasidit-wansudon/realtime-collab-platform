@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeRouteLeave } from 'vue-router'
 
 /** Shows a new code. This is the only time: the server keeps just a hash of it. */
 const props = defineProps<{ code: string; email: string }>()
@@ -8,11 +9,25 @@ const emit = defineEmits<{ saved: [] }>()
 const copied = ref(false)
 const error = ref('')
 
+// Reloading the page or going back loses the code, and nothing would tell later that it is missing.
+let kept = false
+const warn = (e: BeforeUnloadEvent) => {
+  if (!kept) e.preventDefault()
+}
+onMounted(() => window.addEventListener('beforeunload', warn))
+onBeforeUnmount(() => window.removeEventListener('beforeunload', warn))
+onBeforeRouteLeave(() => kept || window.confirm('This code is only shown now. Leave without saving it?'))
+
+function saved() {
+  kept = true
+  emit('saved')
+}
+
 async function copy() {
   error.value = ''
   try {
     await navigator.clipboard.writeText(props.code)
-    copied.value = true
+    copied.value = kept = true
   } catch {
     error.value = 'Copying is blocked by the browser. Select the code and copy it by hand, or download it.'
   }
@@ -34,6 +49,7 @@ function download() {
   link.href = url
   link.download = 'realtime-collab-recovery-code.txt'
   link.click()
+  kept = true
   setTimeout(() => URL.revokeObjectURL(url), 10_000)
 }
 </script>
@@ -53,6 +69,6 @@ function download() {
       <strong>It is only shown now</strong> and works once.
     </p>
     <p class="mt-2 text-sm text-gray-600">Keep it where you keep your passwords, or on paper. Whoever has it can open your account.</p>
-    <button type="button" class="btn-primary mt-5 w-full" @click="emit('saved')">I have saved it</button>
+    <button type="button" class="btn-primary mt-5 w-full" @click="saved">I have saved it</button>
   </div>
 </template>

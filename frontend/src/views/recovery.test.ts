@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { createPinia } from 'pinia'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createApp, type App } from 'vue'
-import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import { createMemoryHistory, createRouter, type Router, RouterView } from 'vue-router'
 import { api, readSession, saveSession } from '@/api'
 import type { User } from '@/types'
 import HomeView from './HomeView.vue'
@@ -58,9 +58,10 @@ async function press(name: string) {
 }
 
 let app: App
-let path: () => string
+let router: Router
+const path = () => router.currentRoute.value.fullPath
 async function open(address: string) {
-  const router = createRouter({
+  router = createRouter({
     history: createMemoryHistory(),
     routes: [
       { path: '/', component: HomeView },
@@ -69,7 +70,6 @@ async function open(address: string) {
       { path: '/join/:token', component: { render: () => 'JOINED' } },
     ],
   })
-  path = () => router.currentRoute.value.fullPath
   await router.push(address)
   const page = document.createElement('div')
   document.body.append(page)
@@ -87,6 +87,7 @@ beforeEach(async () => {
 })
 afterEach(() => {
   app.unmount()
+  vi.unstubAllGlobals()
   document.body.replaceChildren()
 })
 
@@ -104,6 +105,31 @@ it('shows the code once after signing up and keeps no copy in the browser', asyn
   await press('I have saved it')
   expect(path()).toBe('/join/abc')
   expect(text()).not.toContain(NEW)
+})
+
+it('asks before the page is left without saving the code', async () => {
+  const confirm = vi.fn(() => false)
+  vi.stubGlobal('confirm', confirm)
+  const reload = () => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }))
+  await open('/')
+  await router.push('/recover')
+  expect(reload()).toBe(false)
+  fill('Email', 'alice@example.com')
+  fill('Recovery code', 'right code')
+  fill('New password', 'a new password')
+  await press('Set password and sign in')
+
+  expect(reload()).toBe(true)
+  router.back()
+  await settle()
+  expect(confirm).toHaveBeenCalledOnce()
+  expect(path()).toBe('/recover')
+  expect(text()).toContain(NEW)
+
+  await press('I have saved it')
+  expect(confirm).toHaveBeenCalledOnce()
+  expect(path()).toBe('/')
+  expect(reload()).toBe(false)
 })
 
 it('gets back in with the code and shows the next one', async () => {
