@@ -29,7 +29,7 @@ const SILENCE = 75_000
 const OPENING = 60_000
 /** How long the server may take to confirm a change, and how much longer per byte on a slow line. */
 const CONFIRM = 15_000
-const CONFIRM_PER_BYTE = 1 / 50
+const CONFIRM_PER_BYTE = 1 / 10
 
 /** The server refuses larger messages (maxMessageSize in hub.go). */
 const MAX_MESSAGE = 16 << 20
@@ -152,7 +152,10 @@ export class CollabProvider {
     this.sent = []
     ws?.close()
     const { awareness, doc } = this.options
-    removeAwarenessStates(awareness, [...awareness.getStates().keys()].filter((id) => id !== doc.clientID), this)
+    const others = [...awareness.getStates().keys()].filter((id) => id !== doc.clientID)
+    removeAwarenessStates(awareness, others, this)
+    // They will say the same again after the next connection, which must not count as old news.
+    others.forEach((id) => awareness.meta.delete(id))
   }
 
   /** The line is dead although the browser has not noticed. */

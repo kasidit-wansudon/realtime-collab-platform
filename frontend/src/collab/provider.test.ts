@@ -204,7 +204,7 @@ describe('CollabProvider', () => {
       first.deliver(new Uint8Array([5]))
     }
     const receive = vi.spyOn(server, 'receive').mockImplementation(() => {})
-    a.text.insert(0, 'x'.repeat(3_000_000))
+    a.text.insert(0, 'x'.repeat(500_000))
     await settle(50_000)
     receive.mockRestore()
     expect(a.seen).toEqual({ status: 'online', unsaved: true })
@@ -248,6 +248,17 @@ describe('CollabProvider', () => {
     b.provider.destroy()
     await settle()
     expect(names()).toEqual(['Alice'])
+  })
+
+  it('shows the others at once after a new connection', async () => {
+    const a = browser()
+    const b = browser()
+    a.awareness.setLocalStateField('user', { name: 'Alice' })
+    await settle()
+    b.provider.reconnect()
+    expect(b.awareness.getStates().has(a.doc.clientID)).toBe(false)
+    await settle(1000)
+    expect(b.awareness.getStates().get(a.doc.clientID)?.user).toMatchObject({ name: 'Alice' })
   })
 
   it('does not trust what others say about themselves', async () => {
