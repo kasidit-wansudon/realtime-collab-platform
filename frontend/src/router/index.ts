@@ -6,6 +6,7 @@ const router = createRouter({
   routes: [
     { path: '/', name: 'home', component: () => import('@/views/HomeView.vue') },
     { path: '/login', name: 'login', component: () => import('@/views/LoginView.vue') },
+    { path: '/recover', name: 'recover', component: () => import('@/views/RecoverView.vue') },
     {
       path: '/join/:token',
       name: 'join',

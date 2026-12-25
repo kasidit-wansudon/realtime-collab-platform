@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import AccountDialog from '@/components/AccountDialog.vue'
 import Sidebar from '@/components/Sidebar.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useRoomStore } from '@/stores/room'
@@ -7,6 +8,8 @@ import { useRoomStore } from '@/stores/room'
 const auth = useAuthStore()
 const store = useRoomStore() // filled by the sidebar
 const menu = ref(false)
+const later = ref(false)
+const makingCode = ref(false)
 document.title = 'Realtime Collab'
 </script>
 
@@ -25,6 +28,15 @@ document.title = 'Realtime Collab'
       </header>
 
       <div class="flex-1 p-4 md:p-6 overflow-y-auto">
+        <section v-if="auth.needsCode && !later" class="mb-6 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm" aria-label="Recovery code">
+          <p class="text-gray-800">
+            Your account has no recovery code yet. Without one you cannot get back in if you forget your password, because no email is sent.
+          </p>
+          <div class="mt-3 flex flex-wrap gap-2">
+            <button class="btn-primary" @click="makingCode = true">Make a code</button>
+            <button class="btn-secondary" @click="later = true">Later</button>
+          </div>
+        </section>
         <div v-if="!auth.isAuthenticated" class="max-w-3xl mx-auto text-center mt-10 md:mt-20">
           <h2 class="text-3xl md:text-4xl font-bold text-gray-900 mb-4">Write together, at the same time</h2>
           <p class="text-lg text-gray-600 mb-8">Create a room, send a link, and edit Markdown documents together.</p>
@@ -65,5 +77,6 @@ document.title = 'Realtime Collab'
         </div>
       </div>
     </main>
+    <AccountDialog v-if="makingCode" start="code" @close="makingCode = false" />
   </div>
 </template>

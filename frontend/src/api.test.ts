@@ -4,7 +4,7 @@ import { beforeEach, expect, it } from 'vitest'
 import { api, changePassword, readSession, renewToken, saveSession } from './api'
 import type { Session } from './types'
 
-const user = { id: 'u', email: 'alice@example.com', name: 'Alice', created_at: '' }
+const user = { id: 'u', email: 'alice@example.com', name: 'Alice', created_at: '', recovery_code_at: null }
 const session = (name: string): Session => ({ token: `${name}-access`, refresh_token: `${name}-refresh`, user })
 
 /** Stands in for the server: one valid session, a password change replaces it. */

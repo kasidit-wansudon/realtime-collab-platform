@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { errorText } from '@/api'
+import { errorText, refreshUser } from '@/api'
 import { useAuthStore } from '@/stores/auth'
 import { useRoomStore } from '@/stores/room'
+import AccountDialog from './AccountDialog.vue'
 import ModalDialog from './ModalDialog.vue'
-import PasswordDialog from './PasswordDialog.vue'
 
 const open = defineModel<boolean>('open', { default: false })
 
@@ -14,13 +14,14 @@ const store = useRoomStore()
 const router = useRouter()
 
 const creating = ref(false)
-const changingPassword = ref(false)
+const account = ref(false)
 const name = ref('')
 const description = ref('')
 const isPublic = ref(false)
 const error = ref('')
 
 onMounted(async () => {
+  void refreshUser().catch(() => {})
   try {
     await store.fetchRooms()
   } catch (e) {
@@ -82,14 +83,15 @@ async function logout() {
 
     <div class="p-3 border-t border-gray-700">
       <div class="px-2 text-sm text-gray-300 truncate" :title="auth.user?.email">{{ auth.user?.name }}</div>
+      <div v-if="auth.needsCode" class="px-2 text-sm text-amber-300">No recovery code yet</div>
       <div class="flex items-center justify-between gap-2">
-        <button class="text-sm text-gray-400 hover:text-gray-200 px-2 py-1" @click="changingPassword = true">Change password</button>
+        <button class="text-sm text-gray-400 hover:text-gray-200 px-2 py-1" @click="account = true">Account</button>
         <button class="text-sm text-gray-400 hover:text-gray-200 px-2 py-1" @click="logout">Sign out</button>
       </div>
     </div>
   </aside>
 
-  <PasswordDialog v-if="changingPassword" @close="changingPassword = false" />
+  <AccountDialog v-if="account" @close="account = false" />
   <ModalDialog v-if="creating" title="New room" @close="creating = false">
     <form class="space-y-3" @submit.prevent="createRoom">
       <p v-if="error" class="text-sm text-red-600">{{ error }}</p>

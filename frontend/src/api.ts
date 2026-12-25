@@ -1,5 +1,5 @@
 import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios'
-import type { Session } from '@/types'
+import type { Session, User } from '@/types'
 
 /** HTTP client of the backend. It adds the token and renews it once when it expired. */
 export const api = axios.create({ baseURL: '/api' })
@@ -69,6 +69,22 @@ export async function changePassword(current: string, password: string) {
       passwordChange = null
     })
   await passwordChange
+}
+
+/** Makes a new recovery code; the one before stops working. */
+export async function makeRecoveryCode(current: string): Promise<string> {
+  if (!(await renewToken())) throw new Error('Your session has ended. Please sign in again.')
+  const { data } = await api.post<{ recovery_code: string; recovery_code_at: string }>('/auth/recovery-code', { current_password: current })
+  const session = readSession()
+  if (session) saveSession({ ...session, user: { ...session.user, recovery_code_at: data.recovery_code_at } })
+  return data.recovery_code
+}
+
+/** Asks for the account again. Another browser may have made a recovery code. */
+export async function refreshUser() {
+  const { data } = await api.get<User>('/me')
+  const session = readSession()
+  if (session?.user.id === data.id) saveSession({ ...session, user: data })
 }
 
 api.interceptors.request.use((config) => {

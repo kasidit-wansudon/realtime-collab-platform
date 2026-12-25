@@ -5,6 +5,8 @@ export interface User {
   email: string
   name: string
   created_at: string
+  /** When the recovery code was made. null for accounts from before there were codes. */
+  recovery_code_at: string | null
 }
 
 export interface Session {
