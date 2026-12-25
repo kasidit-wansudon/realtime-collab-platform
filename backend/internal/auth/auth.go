@@ -81,30 +81,39 @@ func NewService(db *sql.DB, secret string, cost int) (*Service, error) {
 	return &Service{db: db, secret: []byte(secret), cost: cost, now: time.Now, dummy: dummy}, nil
 }
 
-// Register creates an account.
-func (s *Service) Register(email, password, name string) (*models.User, error) {
+// Register creates an account and its recovery code, which cannot be read again later.
+func (s *Service) Register(email, password, name string) (user *models.User, code string, err error) {
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), s.cost)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	user := &models.User{
-		ID:        uuid.NewString(),
-		Email:     strings.TrimSpace(email),
-		Name:      strings.TrimSpace(name),
-		CreatedAt: time.Now().UTC(),
+	if code, err = newCode(); err != nil {
+		return nil, "", err
 	}
-	res, err := s.db.Exec(`INSERT INTO users (id, email, name, password_hash, created_at)
-		VALUES (?, ?, ?, ?, ?) ON CONFLICT (email) DO NOTHING`,
-		user.ID, user.Email, user.Name, string(hash), user.CreatedAt)
+	now := s.now().UTC()
+	user = &models.User{
+		ID:             uuid.NewString(),
+		Email:          strings.TrimSpace(email),
+		Name:           strings.TrimSpace(name),
+		CreatedAt:      now,
+		RecoveryCodeAt: &now,
+	}
+
+	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return nil, err
-	} else if n == 0 {
-		return nil, ErrEmailTaken
+	defer func() { _ = tx.Rollback() }()
+	if err := changeOne(tx, ErrEmailTaken, `INSERT INTO users (id, email, name, password_hash, created_at)
+		VALUES (?, ?, ?, ?, ?) ON CONFLICT (email) DO NOTHING`,
+		user.ID, user.Email, user.Name, string(hash), now); err != nil {
+		return nil, "", err
 	}
-	return user, nil
+	if _, err := tx.Exec(`INSERT INTO recovery_codes (user_id, code_hash, created_at) VALUES (?, ?, ?)`,
+		user.ID, hashCode(code), now); err != nil {
+		return nil, "", err
+	}
+	return user, code, tx.Commit()
 }
 
 // Login checks an address and password and starts a session.
@@ -137,8 +146,9 @@ func (s *Service) Login(email, password string) (*models.User, *Tokens, error) {
 // User returns the account with the given ID.
 func (s *Service) User(id string) (*models.User, error) {
 	u := &models.User{}
-	err := s.db.QueryRow(`SELECT id, email, name, created_at FROM users WHERE id = ?`, id).
-		Scan(&u.ID, &u.Email, &u.Name, &u.CreatedAt)
+	err := s.db.QueryRow(`SELECT users.id, email, name, users.created_at, recovery_codes.created_at
+		FROM users LEFT JOIN recovery_codes ON user_id = users.id WHERE users.id = ?`, id).
+		Scan(&u.ID, &u.Email, &u.Name, &u.CreatedAt, &u.RecoveryCodeAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrInvalidToken
 	}
@@ -148,6 +158,20 @@ func (s *Service) User(id string) (*models.User, error) {
 // execer is the database or a transaction.
 type execer interface {
 	Exec(query string, args ...any) (sql.Result, error)
+}
+
+// changeOne runs a statement that changes one row, and returns refused if there was none.
+func changeOne(db execer, refused error, query string, args ...any) error {
+	res, err := db.Exec(query, args...)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return refused
+	}
+	return nil
 }
 
 // StartSession signs a user in who has just signed up.
@@ -169,16 +193,10 @@ func (s *Service) newSession(userID, hash string) (*Tokens, error) {
 // startSession returns ErrWrongPassword when hash is no longer that of the password.
 func (s *Service) startSession(db execer, userID, hash string) (*Tokens, error) {
 	id := uuid.NewString()
-	res, err := db.Exec(`INSERT INTO sessions (id, user_id, expires_at)
+	if err := changeOne(db, ErrWrongPassword, `INSERT INTO sessions (id, user_id, expires_at)
 		SELECT ?, id, ? FROM users WHERE id = ? AND password_hash = ?`,
-		id, s.now().Add(refreshLifetime).Unix(), userID, hash)
-	if err != nil {
+		id, s.now().Add(refreshLifetime).Unix(), userID, hash); err != nil {
 		return nil, err
-	}
-	if n, err := res.RowsAffected(); err != nil {
-		return nil, err
-	} else if n == 0 {
-		return nil, ErrWrongPassword
 	}
 	return s.issueTokens(id, userID)
 }
@@ -189,15 +207,9 @@ func (s *Service) Refresh(token string) (*Tokens, *models.User, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	res, err := s.db.Exec(`UPDATE sessions SET expires_at = ? WHERE id = ?`,
-		s.now().Add(refreshLifetime).Unix(), session.ID)
-	if err != nil {
+	if err := changeOne(s.db, ErrInvalidToken, `UPDATE sessions SET expires_at = ? WHERE id = ?`,
+		s.now().Add(refreshLifetime).Unix(), session.ID); err != nil {
 		return nil, nil, err
-	}
-	if n, err := res.RowsAffected(); err != nil {
-		return nil, nil, err
-	} else if n == 0 {
-		return nil, nil, ErrInvalidToken
 	}
 	user, err := s.User(session.UserID)
 	if err != nil {
@@ -210,41 +222,51 @@ func (s *Service) Refresh(token string) (*Tokens, *models.User, error) {
 // ChangePassword sets a new password and ends all sessions of the user, also the one
 // that asks: somebody else may have a copy of its tokens. It gets a new one.
 func (s *Service) ChangePassword(userID, current, password string) (*Tokens, error) {
-	old, err := s.passwordHash("id", userID)
+	old, err := s.checkPassword(userID, current)
 	if err != nil {
 		return nil, err
-	}
-	if bcrypt.CompareHashAndPassword([]byte(old), []byte(current)) != nil {
-		return nil, ErrWrongPassword
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), s.cost)
 	if err != nil {
 		return nil, err
 	}
+	return s.startOver(userID, string(hash), func(tx *sql.Tx) error {
+		// Two changes at the same time: the second one no longer knows the current password.
+		return changeOne(tx, ErrWrongPassword, `UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?`,
+			string(hash), userID, old)
+	})
+}
 
+// startOver sets the password with change, which must result in the given hash, ends all
+// sessions of the user and starts a new one. All of it happens or nothing.
+func (s *Service) startOver(userID, hash string, change func(*sql.Tx) error) (*Tokens, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// Two changes at the same time: the second one no longer knows the current password.
-	res, err := tx.Exec(`UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?`, string(hash), userID, old)
-	if err != nil {
+	if err := change(tx); err != nil {
 		return nil, err
-	}
-	if n, err := res.RowsAffected(); err != nil {
-		return nil, err
-	} else if n == 0 {
-		return nil, ErrWrongPassword
 	}
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
 		return nil, err
 	}
-	tokens, err := s.startSession(tx, userID, string(hash))
+	tokens, err := s.startSession(tx, userID, hash)
 	if err != nil {
 		return nil, err
 	}
 	return tokens, tx.Commit()
+}
+
+// checkPassword returns the hash that fits the current password of a user.
+func (s *Service) checkPassword(userID, current string) (hash string, err error) {
+	if hash, err = s.passwordHash("id", userID); err != nil {
+		return "", err
+	}
+	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(current)) != nil {
+		return "", ErrWrongPassword
+	}
+	return hash, nil
 }
 
 // passwordHash finds the hash by "id" or "email".

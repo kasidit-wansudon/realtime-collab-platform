@@ -48,7 +48,9 @@ func (h *Handler) Router() *gin.Engine {
 	public.POST("/register", h.Register)
 	public.POST("/login", h.Login)
 	public.POST("/refresh", h.RefreshToken)
+	public.POST("/recover", h.Recover)
 	public.POST("/password", h.auth.Middleware, h.ChangePassword)
+	public.POST("/recovery-code", h.auth.Middleware, h.NewRecoveryCode)
 
 	p := r.Group("/api", h.auth.Middleware)
 	p.GET("/me", h.GetCurrentUser)
@@ -94,7 +96,7 @@ func fail(c *gin.Context, err error) {
 		status = http.StatusForbidden
 	case errors.Is(err, auth.ErrEmailTaken):
 		status = http.StatusConflict
-	case errors.Is(err, auth.ErrBadCredentials), errors.Is(err, auth.ErrInvalidToken):
+	case errors.Is(err, auth.ErrBadCredentials), errors.Is(err, auth.ErrWrongCode), errors.Is(err, auth.ErrInvalidToken):
 		status = http.StatusUnauthorized
 	default:
 		log.Error().Err(err).Str("route", c.FullPath()).Msg("request failed")
@@ -126,14 +128,27 @@ func bind(c *gin.Context, req any) bool {
 type session struct {
 	*auth.Tokens
 	User *models.User `json:"user"`
+	// RecoveryCode is only sent when it was made just now.
+	RecoveryCode string `json:"recovery_code,omitempty"`
 }
 
 // deviceCookie marks a browser that has signed in before. It gives no access, see
 // auth.KnownDevice, so it may also be used without HTTPS.
 const deviceCookie = "device"
 
+// device returns the ID of this browser if it is known for the account, or "".
+func (h *Handler) device(c *gin.Context, email string) string {
+	cookie, err := c.Cookie(deviceCookie)
+	if err != nil {
+		return ""
+	}
+	id, _ := h.auth.KnownDevice(cookie, email)
+	return id
+}
+
 // sendSession answers with a new session after signing in or up, or with the error.
-func (h *Handler) sendSession(c *gin.Context, status int, tokens *auth.Tokens, user *models.User, err error) {
+// code is the new recovery code, if there is one.
+func (h *Handler) sendSession(c *gin.Context, status int, tokens *auth.Tokens, user *models.User, code string, err error) {
 	if err != nil {
 		fail(c, err)
 		return
@@ -147,7 +162,7 @@ func (h *Handler) sendSession(c *gin.Context, status int, tokens *auth.Tokens, u
 		Name: deviceCookie, Value: device, Path: "/api/auth", MaxAge: int(lifetime.Seconds()),
 		HttpOnly: true, SameSite: http.SameSiteStrictMode,
 	})
-	c.JSON(status, session{tokens, user})
+	c.JSON(status, session{tokens, user, code})
 }
 
 // tooLong answers with 400 if bcrypt cannot use the whole password.
@@ -176,13 +191,13 @@ func (h *Handler) Register(c *gin.Context) {
 	if !allowed(c, h.attempts.signUp(h.proxies.Client(c.Request), req.Email)) {
 		return
 	}
-	user, err := h.auth.Register(req.Email, req.Password, req.Name)
+	user, code, err := h.auth.Register(req.Email, req.Password, req.Name)
 	if err != nil {
 		fail(c, err)
 		return
 	}
 	tokens, err := h.auth.StartSession(user.ID)
-	h.sendSession(c, http.StatusCreated, tokens, user, err)
+	h.sendSession(c, http.StatusCreated, tokens, user, code, err)
 }
 
 // Login authenticates a user and returns tokens.
@@ -194,11 +209,7 @@ func (h *Handler) Login(c *gin.Context) {
 	if !bind(c, &req) {
 		return
 	}
-	device := ""
-	if cookie, err := c.Cookie(deviceCookie); err == nil {
-		device, _ = h.auth.KnownDevice(cookie, req.Email)
-	}
-	uses := h.attempts.signIn(h.proxies.Client(c.Request), req.Email, device)
+	uses := h.attempts.signIn(h.proxies.Client(c.Request), req.Email, h.device(c, req.Email))
 	if !allowed(c, uses) {
 		return
 	}
@@ -206,7 +217,7 @@ func (h *Handler) Login(c *gin.Context) {
 	if !errors.Is(err, auth.ErrBadCredentials) {
 		limit.ReturnAll(uses...)
 	}
-	h.sendSession(c, http.StatusOK, tokens, user, err)
+	h.sendSession(c, http.StatusOK, tokens, user, "", err)
 }
 
 // RefreshToken issues new tokens for a refresh token.
@@ -216,7 +227,7 @@ func (h *Handler) RefreshToken(c *gin.Context) {
 	}
 	if bind(c, &req) {
 		tokens, user, err := h.auth.Refresh(req.RefreshToken)
-		answer(c, http.StatusOK, session{tokens, user}, err)
+		answer(c, http.StatusOK, session{Tokens: tokens, User: user}, err)
 	}
 }
 
@@ -231,7 +242,7 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 		return
 	}
 	current := auth.Current(c)
-	uses := h.attempts.changePassword(current.ID)
+	uses := h.attempts.currentPassword(current.ID)
 	if !allowed(c, uses) {
 		return
 	}
@@ -245,7 +256,57 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 	}
 	h.hub.SignOut(current.UserID)
 	user, err := h.auth.User(current.UserID)
-	h.sendSession(c, http.StatusOK, tokens, user, err)
+	h.sendSession(c, http.StatusOK, tokens, user, "", err)
+}
+
+// Recover sets a new password with the recovery code, ends all sessions of the user with
+// their WebSockets and signs this browser in. The answer has the next code.
+func (h *Handler) Recover(c *gin.Context) {
+	var req struct {
+		Email    string `json:"email" binding:"required,max=200"`
+		Code     string `json:"recovery_code" binding:"required,max=100"`
+		Password string `json:"new_password" binding:"required,min=8"`
+	}
+	if !bind(c, &req) || tooLong(c, req.Password) {
+		return
+	}
+	code, ok := auth.ReadCode(req.Code)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "A recovery code has 20 letters and numbers. Please check that it is complete."})
+		return
+	}
+	uses := h.attempts.recovery(h.proxies.Client(c.Request), req.Email, h.device(c, req.Email))
+	if !allowed(c, uses) {
+		return
+	}
+	user, tokens, next, err := h.auth.Recover(req.Email, code, req.Password)
+	if !errors.Is(err, auth.ErrWrongCode) {
+		limit.ReturnAll(uses...)
+	}
+	if err == nil {
+		h.hub.SignOut(user.ID)
+	}
+	h.sendSession(c, http.StatusOK, tokens, user, next, err)
+}
+
+// NewRecoveryCode makes a new recovery code; the one before stops working.
+func (h *Handler) NewRecoveryCode(c *gin.Context) {
+	var req struct {
+		Current string `json:"current_password" binding:"required"`
+	}
+	if !bind(c, &req) {
+		return
+	}
+	current := auth.Current(c)
+	uses := h.attempts.currentPassword(current.ID)
+	if !allowed(c, uses) {
+		return
+	}
+	code, created, err := h.auth.NewRecoveryCode(current.UserID, req.Current)
+	if !errors.Is(err, auth.ErrWrongPassword) {
+		limit.ReturnAll(uses...)
+	}
+	answer(c, http.StatusCreated, gin.H{"recovery_code": code, "recovery_code_at": created}, err)
 }
 
 // GetCurrentUser returns the signed-in user.

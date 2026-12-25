@@ -21,6 +21,9 @@ type User struct {
 	Email     string    `json:"email"`
 	Name      string    `json:"name"`
 	CreatedAt time.Time `json:"created_at"`
+	// RecoveryCodeAt is when the recovery code was made. Accounts from before there were
+	// recovery codes have none.
+	RecoveryCodeAt *time.Time `json:"recovery_code_at"`
 }
 
 // Room represents a collaborative workspace. Role and IsMember are those of the user

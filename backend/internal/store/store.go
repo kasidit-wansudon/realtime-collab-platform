@@ -31,6 +31,11 @@ CREATE TABLE IF NOT EXISTS sessions (
 	expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS recovery_codes (
+	user_id    TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+	code_hash  TEXT NOT NULL,
+	created_at TIMESTAMP NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rooms (
 	id          TEXT PRIMARY KEY,
 	name        TEXT NOT NULL,

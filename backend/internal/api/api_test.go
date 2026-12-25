@@ -77,6 +77,7 @@ type user struct {
 	Refresh string
 	Device  string // cookie
 	Address string // as a proxy would tell it
+	Code    string // recovery code
 }
 
 func (s *server) register(name string) *user {
@@ -85,11 +86,12 @@ func (s *server) register(name string) *user {
 		Token        string `json:"token"`
 		RefreshToken string `json:"refresh_token"`
 		User         models.User
+		RecoveryCode string `json:"recovery_code"`
 	}
 	u := &user{s: s}
 	status := u.call("POST", "/api/auth/register", gin.H{"email": name + "@example.com", "password": "password-" + name, "name": name}, &res)
 	require.Equal(s.t, http.StatusCreated, status)
-	u.ID, u.Token, u.Refresh = res.User.ID, res.Token, res.RefreshToken
+	u.ID, u.Token, u.Refresh, u.Code = res.User.ID, res.Token, res.RefreshToken, res.RecoveryCode
 	return u
 }
 

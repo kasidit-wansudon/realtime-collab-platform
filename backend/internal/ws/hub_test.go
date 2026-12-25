@@ -24,7 +24,7 @@ func TestSessionEndsWhileJoining(t *testing.T) {
 	rooms := room.NewService(db)
 	hub := NewHub(authSvc, rooms, crdt.NewLog(db))
 
-	user, err := authSvc.Register("alice@example.com", "password", "Alice")
+	user, _, err := authSvc.Register("alice@example.com", "password", "Alice")
 	require.NoError(t, err)
 	r, err := rooms.Create(user.ID, "Room", "", false)
 	require.NoError(t, err)

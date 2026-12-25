@@ -13,14 +13,18 @@ import (
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/limit"
 )
 
-// attempts limits how often somebody may try to sign in, to sign up, or to change a
-// password. A limit is a number of attempts at once and then one per interval, so
+// attempts limits how often somebody may try to sign in, to sign up, to use a recovery
+// code, or to give the current password again. A limit is a number of attempts at once and then one per interval, so
 // nobody ever waits longer than one interval for the next attempt.
 //
 // Only wrong passwords count for signing in. The account limit stops guessing from
 // many addresses. Alone it would let strangers keep the owner out, so a browser that
 // has signed in to the account before has attempts of its own that nobody else can use
 // up. Sessions that exist are never affected.
+//
+// Recovery codes are counted apart, because whoever needs one has often used up the
+// attempts to sign in. They have no account limit: a code of 100 random bits cannot be
+// guessed from many addresses either, so the limit could only keep the owner out.
 type attempts struct {
 	signInAddress *limit.Limiter // one address, all accounts
 	signInPair    *limit.Limiter // one address, one account
@@ -30,7 +34,11 @@ type attempts struct {
 	signUpAddress *limit.Limiter
 	signUpAccount *limit.Limiter
 
-	password *limit.Limiter // the current password, asked again to change it
+	recoverAddress *limit.Limiter
+	recoverPair    *limit.Limiter
+	recoverDevice  *limit.Limiter
+
+	password *limit.Limiter // the current password, asked again to change it or for a new code
 }
 
 func newAttempts() *attempts {
@@ -41,7 +49,12 @@ func newAttempts() *attempts {
 		signInDevice:  limit.New(5, time.Minute),
 		signUpAddress: limit.New(20, 3*time.Minute),
 		signUpAccount: limit.New(5, 15*time.Second),
-		password:      limit.New(5, time.Minute),
+
+		recoverAddress: limit.New(20, 30*time.Second),
+		recoverPair:    limit.New(5, time.Minute),
+		recoverDevice:  limit.New(5, time.Minute),
+
+		password: limit.New(5, time.Minute),
 	}
 }
 
@@ -67,7 +80,18 @@ func (a *attempts) signUp(address, email string) []limit.Use {
 	}
 }
 
-func (a *attempts) changePassword(sessionID string) []limit.Use {
+// recovery returns what an attempt with a recovery code uses, device as in signIn.
+func (a *attempts) recovery(address, email, device string) []limit.Use {
+	if device != "" {
+		return []limit.Use{{Limiter: a.recoverDevice, Key: device}}
+	}
+	return []limit.Use{
+		{Limiter: a.recoverAddress, Key: address},
+		{Limiter: a.recoverPair, Key: address + " " + account(email)},
+	}
+}
+
+func (a *attempts) currentPassword(sessionID string) []limit.Use {
 	return []limit.Use{{Limiter: a.password, Key: sessionID}}
 }
 
