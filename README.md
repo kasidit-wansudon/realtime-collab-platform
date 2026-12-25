@@ -11,7 +11,7 @@ Portfolio project, started in March 2026 and completed in December 2026. It work
 ## What it does
 
 - Several people edit one document at the same time and see each other's cursors
-- If the connection breaks, everyone keeps writing; the changes are merged when it is back
+- If the connection breaks, everyone keeps writing; the changes are merged when it is back. Until then they are only in the open page, which asks before you leave it
 - Rooms with several documents; invite others with a link, as editor or as reader
 - Public rooms that everyone with an account can read
 - Live Markdown preview, saved versions that can be restored

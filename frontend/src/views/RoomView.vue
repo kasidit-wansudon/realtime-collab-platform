@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { AxiosError } from 'axios'
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router'
 import { api, errorText } from '@/api'
 import DocumentPane from '@/components/DocumentPane.vue'
 import ShareDialog from '@/components/ShareDialog.vue'
@@ -29,6 +29,9 @@ const deletedHere = new Set<string>()
 /** Counts how often the open document was opened again after the server closed it. */
 const reopened = ref(0)
 let reopenedAt = 0
+
+/** The open document has changes that the server has not stored. Only the pane holds them. */
+const unsaved = ref(false)
 
 const canEdit = computed(() => room.value?.role === 'owner' || room.value?.role === 'editor')
 const current = computed(() => documents.value.find((d) => d.id === props.documentId))
@@ -88,9 +91,27 @@ const timer = setInterval(() => {
 }, 5000)
 onUnmounted(() => clearInterval(timer))
 
-function select(id: string) {
+async function mayLeave() {
+  if (!unsaved.value || leaving.value || !current.value) return true
+  // Changes that are on their way need only a moment.
+  await new Promise<void>((resolve) => {
+    const stop = watch(unsaved, () => done())
+    const timeout = setTimeout(() => done(), 1000)
+    const done = () => {
+      stop()
+      clearTimeout(timeout)
+      resolve()
+    }
+  })
+  if (!unsaved.value || !current.value) return true
+  return confirm('Your last changes are not saved, because the server cannot be reached. Leave and lose them?')
+}
+onBeforeRouteUpdate(mayLeave)
+onBeforeRouteLeave(mayLeave)
+
+async function select(list: HTMLSelectElement) {
   notice.value = ''
-  void open(id)
+  if (await open(list.value)) list.value = props.documentId ?? '' // stayed here
 }
 
 async function addDocument() {
@@ -169,7 +190,7 @@ async function left() {
           :value="documentId"
           class="min-w-0 flex-1 md:flex-none md:w-64 rounded border border-gray-300 bg-white px-2 py-1.5 text-base md:text-sm"
           aria-label="Document"
-          @change="select(($event.target as HTMLSelectElement).value)"
+          @change="select($event.target as HTMLSelectElement)"
         >
           <option v-for="d in documents" :key="d.id" :value="d.id">{{ d.title }}</option>
         </select>
@@ -190,6 +211,7 @@ async function left() {
         :document="current"
         :can-edit="canEdit"
         @denied="denied"
+        @unsaved="unsaved = $event"
       />
       <p v-else-if="room && !gone && !error" class="p-6 text-sm text-gray-600">This room has no documents.</p>
 

@@ -13,7 +13,7 @@ import PresenceList, { type Person } from './PresenceList.vue'
 
 // The parent creates a new pane for every document (key), so this runs once.
 const props = defineProps<{ document: Document; canEdit: boolean }>()
-const emit = defineEmits<{ denied: [] }>()
+const emit = defineEmits<{ denied: []; unsaved: [now: boolean] }>()
 
 const COLORS = ['#2563eb', '#15803d', '#b45309', '#7e22ce', '#be185d', '#4338ca', '#b91c1c', '#0f766e']
 
@@ -52,7 +52,10 @@ const provider = new CollabProvider({
     if (s === 'online') wasOnline.value = true
     if (s === 'denied') emit('denied')
   },
-  onUnsaved: (u) => (unsaved.value = u),
+  onUnsaved: (u) => {
+    unsaved.value = u
+    emit('unsaved', u)
+  },
 })
 
 const statusText = computed(() => {
@@ -82,6 +85,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('online', online)
   window.removeEventListener('beforeunload', leave)
   window.removeEventListener('pagehide', hide)
+  emit('unsaved', false) // what is not saved by now is gone
   provider.destroy()
   awareness.destroy()
   doc.destroy()

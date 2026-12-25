@@ -47,8 +47,9 @@ async function createRoom() {
 }
 
 async function logout() {
+  // First leave the page: it may ask because of unsaved text, and "Cancel" keeps the session.
+  if (await router.push('/login')) return
   auth.logout()
-  await router.push('/login')
 }
 </script>
 

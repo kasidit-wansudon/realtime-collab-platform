@@ -3,7 +3,7 @@ import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 
 import { createPinia } from 'pinia'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createApp, defineComponent, h, type App } from 'vue'
-import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import { createMemoryHistory, createRouter, type Router, RouterView } from 'vue-router'
 import { api } from '@/api'
 import type { Document, Room } from '@/types'
 import RoomView from './RoomView.vue'
@@ -17,14 +17,16 @@ const document_ = (id: string, title: string): Document => ({ id, title, room_id
 // Stands in for the editor with its WebSocket.
 let opened: string[]
 let closeSocket: () => void
+let setUnsaved: (unsaved: boolean) => void
 vi.mock('@/components/Sidebar.vue', () => ({ default: { render: () => null } }))
 vi.mock('@/components/DocumentPane.vue', () => ({
   default: defineComponent({
     props: { document: { type: Object, required: true }, canEdit: Boolean },
-    emits: ['denied'],
+    emits: ['denied', 'unsaved'],
     setup(props, { emit }) {
       opened.push(`${props.document.id} ${props.canEdit ? 'write' : 'read'}`)
       closeSocket = () => emit('denied')
+      setUnsaved = (unsaved) => emit('unsaved', unsaved)
       return () => h('div', 'EDITOR')
     },
   }),
@@ -51,11 +53,12 @@ async function adapter(config: InternalAxiosRequestConfig): Promise<AxiosRespons
 
 let app: App
 let page: HTMLElement
+let router: Router
 const text = () => page.textContent ?? ''
 const buttons = () => [...page.querySelectorAll('button')]
 
 async function open() {
-  const router = createRouter({
+  router = createRouter({
     history: createMemoryHistory(),
     routes: [
       { path: '/', component: { render: () => 'HOME' } },
@@ -66,6 +69,13 @@ async function open() {
   page = document.createElement('div')
   app = createApp(RouterView).use(router).use(createPinia())
   app.mount(page)
+  await settle()
+}
+
+async function choose(id: string) {
+  const list = page.querySelector('select')!
+  list.value = id
+  list.dispatchEvent(new Event('change'))
   await settle()
 }
 
@@ -139,4 +149,38 @@ it('notices changes in a room without documents', async () => {
   vi.advanceTimersByTime(5000)
   await settle()
   expect(opened).toEqual(['c write'])
+})
+
+it('asks before unsaved changes are lost', async () => {
+  const answers = [false, false, true]
+  const ask = vi.fn(() => answers.shift())
+  vi.stubGlobal('confirm', ask)
+  await open()
+  setUnsaved(true)
+
+  await choose('b')
+  await vi.waitFor(() => expect(ask).toHaveBeenCalledTimes(1), 2000)
+  await settle()
+  expect(opened).toEqual(['a write'])
+  expect(page.querySelector('select')!.value).toBe('a')
+
+  await router.push('/')
+  expect(ask).toHaveBeenCalledTimes(2)
+  expect(text()).toContain('EDITOR')
+
+  await router.push('/')
+  expect(text()).toBe('HOME')
+})
+
+it('does not ask when the changes are saved a moment later', async () => {
+  const ask = vi.fn(() => false)
+  vi.stubGlobal('confirm', ask)
+  await open()
+  setUnsaved(true)
+  await choose('b')
+  expect(opened).toEqual(['a write'])
+  setUnsaved(false)
+  await settle()
+  expect(opened).toEqual(['a write', 'b write'])
+  expect(ask).not.toHaveBeenCalled()
 })
