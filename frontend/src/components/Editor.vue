@@ -1,9 +1,31 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from '@codemirror/autocomplete'
+import { defaultKeymap } from '@codemirror/commands'
 import { markdown } from '@codemirror/lang-markdown'
+import {
+  bracketMatching,
+  defaultHighlightStyle,
+  foldGutter,
+  foldKeymap,
+  indentOnInput,
+  syntaxHighlighting,
+} from '@codemirror/language'
+import { highlightSelectionMatches, searchKeymap } from '@codemirror/search'
 import { EditorState } from '@codemirror/state'
-import { EditorView, keymap, placeholder } from '@codemirror/view'
-import { basicSetup } from 'codemirror'
+import {
+  crosshairCursor,
+  drawSelection,
+  dropCursor,
+  EditorView,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  highlightSpecialChars,
+  keymap,
+  lineNumbers,
+  placeholder,
+  rectangularSelection,
+} from '@codemirror/view'
 import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next'
 import type { Awareness } from 'y-protocols/awareness'
 import type * as Y from 'yjs'
@@ -12,15 +34,44 @@ const props = defineProps<{ text: Y.Text; awareness: Awareness; readOnly: boolea
 const host = ref<HTMLDivElement>()
 let view: EditorView | undefined
 
+// basicSetup of CodeMirror without its undo history. That one also holds the changes of the
+// other people and would take them back; the undo of yCollab knows only the user's own.
+const setup = [
+  lineNumbers(),
+  highlightActiveLineGutter(),
+  highlightSpecialChars(),
+  foldGutter(),
+  drawSelection(),
+  dropCursor(),
+  EditorState.allowMultipleSelections.of(true),
+  indentOnInput(),
+  syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+  bracketMatching(),
+  closeBrackets(),
+  autocompletion(),
+  rectangularSelection(),
+  crosshairCursor(),
+  highlightActiveLine(),
+  highlightSelectionMatches(),
+  keymap.of([
+    ...yUndoManagerKeymap,
+    // Would underline in a page, or show its source.
+    { key: 'Mod-u', run: () => true },
+    ...closeBracketsKeymap,
+    ...defaultKeymap,
+    ...searchKeymap,
+    ...foldKeymap,
+    ...completionKeymap,
+  ]),
+]
+
 onMounted(() => {
   view = new EditorView({
     parent: host.value,
     state: EditorState.create({
       doc: props.text.toString(),
       extensions: [
-        // Before basicSetup: undo must only take back the user's own changes.
-        keymap.of(yUndoManagerKeymap),
-        basicSetup,
+        setup,
         markdown(),
         EditorView.lineWrapping,
         EditorView.contentAttributes.of({ 'aria-label': 'Document text' }),
