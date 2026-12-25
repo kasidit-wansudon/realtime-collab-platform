@@ -5,7 +5,21 @@ import { marked } from 'marked'
 
 const props = defineProps<{ content: string }>()
 
-const html = computed(() => DOMPurify.sanitize(marked.parse(props.content, { async: false })))
+// Everybody can write into the HTML of a document. It must not look like a part of this
+// page: no forms, and nothing that can be placed over the rest.
+const purify = DOMPurify(window)
+purify.addHook('afterSanitizeAttributes', (node) => {
+  // The boxes of a task list are the only fields.
+  if (node.nodeName !== 'INPUT') return
+  if (node.getAttribute('type') === 'checkbox') node.setAttribute('disabled', '')
+  else node.remove()
+})
+const FORBIDDEN = {
+  FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select', 'dialog'],
+  FORBID_ATTR: ['style', 'class', 'popover'],
+}
+
+const html = computed(() => purify.sanitize(marked.parse(props.content, { async: false }), FORBIDDEN))
 </script>
 
 <template>
