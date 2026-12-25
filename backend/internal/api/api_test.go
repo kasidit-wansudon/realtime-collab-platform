@@ -361,6 +361,24 @@ func TestPublicRoomIsReadOnlyForVisitors(t *testing.T) {
 	assert.Equal(t, ws.CloseNotFound, guest.open(doc.ID).closed())
 }
 
+func TestReaderCannotSendLargeAwareness(t *testing.T) {
+	s := newServer(t)
+	alice, guest := s.register("alice"), s.register("guest")
+	_, doc := alice.newRoom(true)
+	a := alice.open(doc.ID)
+	assert.Equal(t, "sync ", a.next())
+	reader := guest.open(doc.ID)
+	assert.Equal(t, "sync ", reader.next())
+	assert.Equal(t, "joined", a.next())
+
+	reader.send(1, "cursor")
+	assert.Equal(t, "awareness cursor", a.next())
+	reader.send(1, strings.Repeat("x", 1<<20))
+	assert.Equal(t, websocket.CloseMessageTooBig, reader.closed())
+	a.send(0, "u1")
+	assert.Equal(t, "stored", a.next(), "the editor gets nothing of it and stays connected")
+}
+
 func TestEditingTogether(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
 	s := start(t, path, "")

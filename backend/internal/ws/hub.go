@@ -37,6 +37,7 @@ const (
 	pongWait       = 60 * time.Second
 	pingPeriod     = 30 * time.Second
 	maxMessageSize = 16 << 20
+	maxAwareness   = 16 << 10 // a name, a colour and a cursor need a few hundred bytes
 	sendBuffer     = 256
 )
 
@@ -96,6 +97,14 @@ func (c *client) enqueue(msg []byte) {
 	case c.send <- msg:
 	default:
 		c.close(websocket.CloseTryAgainLater, "too slow")
+	}
+}
+
+// offer is enqueue for messages that a browser can do without. They take at most half of
+// the queue, so that nobody is disconnected because of the cursors of others.
+func (c *client) offer(msg []byte) {
+	if len(c.send) < cap(c.send)/2 {
+		c.enqueue(msg)
 	}
 }
 
@@ -277,7 +286,7 @@ func (h *Hub) join(c *client) bool {
 		h.docs[c.docID] = make(map[*client]struct{})
 	}
 	h.docs[c.docID][c] = struct{}{}
-	h.relay(c, []byte{msgJoined})
+	h.relay(c, []byte{msgJoined}, (*client).enqueue)
 	return true
 }
 
@@ -291,10 +300,10 @@ func (h *Hub) leave(c *client) {
 }
 
 // relay sends a message to all other browsers with the same document. h.mu is held.
-func (h *Hub) relay(from *client, msg []byte) {
+func (h *Hub) relay(from *client, msg []byte, send func(*client, []byte)) {
 	for other := range h.docs[from.docID] {
 		if other != from {
-			other.enqueue(msg)
+			send(other, msg)
 		}
 	}
 }
@@ -332,7 +341,12 @@ func (h *Hub) handle(c *client, data []byte) bool {
 	}
 
 	if data[0] == msgAwareness {
-		h.relay(c, data)
+		// Readers may send these too, so they must not be able to fill the queues.
+		if len(data) > maxAwareness {
+			c.close(websocket.CloseMessageTooBig, "too large")
+			return false
+		}
+		h.relay(c, data, (*client).offer)
 		return true
 	}
 	if !c.canEdit {
@@ -349,7 +363,7 @@ func (h *Hub) handle(c *client, data []byte) bool {
 			return false
 		}
 		c.enqueue(numbered(msgStored, seq, nil))
-		h.relay(c, numbered(msgUpdate, seq, data[1:]))
+		h.relay(c, numbered(msgUpdate, seq, data[1:]), (*client).enqueue)
 	case msgSnapshot:
 		if len(data) <= 9 {
 			c.close(websocket.CloseUnsupportedData, "unexpected message")

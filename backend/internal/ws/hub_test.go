@@ -49,3 +49,19 @@ func TestSessionEndsWhileJoining(t *testing.T) {
 	assert.Equal(t, CloseUnauthorized, after.code)
 	assert.Equal(t, 1, hub.Online(docs[0].ID))
 }
+
+// A reader of a public room may send cursors as fast as he likes.
+func TestCursorsDoNotDisconnectSlowBrowsers(t *testing.T) {
+	newClient := func() *client {
+		return &client{send: make(chan []byte, sendBuffer), done: make(chan struct{}), docID: "d", canEdit: true}
+	}
+	slow, sender := newClient(), newClient()
+	hub := NewHub(nil, nil, nil)
+	hub.docs["d"] = map[*client]struct{}{slow: {}, sender: {}}
+
+	for range 2 * sendBuffer {
+		assert.True(t, hub.handle(sender, []byte{msgAwareness, 'x'}))
+	}
+	assert.Zero(t, slow.code, "still connected")
+	assert.Len(t, slow.send, sendBuffer/2, "the other half is left for changes of the text")
+}
