@@ -93,4 +93,4 @@ An IPv6 address counts by its /64 network, because one customer gets at least th
 
 ## Limits
 
-One server process. The hub is in memory and SQLite is a file next to it; running several servers would need a shared database and a message channel between them. A single WebSocket message may have 16 MB.
+One server process. The hub is in memory and SQLite is a file next to it; running several servers would need a shared database and a message channel between them. A document can have 4 MB of text; the editor refuses to insert more, because a larger one could not be saved as a version. A single WebSocket message may have 16 MB, one with a cursor 16 KB.

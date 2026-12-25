@@ -26,13 +26,29 @@ import {
   placeholder,
   rectangularSelection,
 } from '@codemirror/view'
-import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next'
+import { yCollab, ySyncAnnotation, yUndoManagerKeymap } from 'y-codemirror.next'
 import type { Awareness } from 'y-protocols/awareness'
 import type * as Y from 'yjs'
 
+/** In bytes. The server takes a saved version of up to 4 MB. */
+const MAX_TEXT = 4_000_000
+
 const props = defineProps<{ text: Y.Text; awareness: Awareness; readOnly: boolean }>()
+const emit = defineEmits<{ full: [now: boolean] }>()
 const host = ref<HTMLDivElement>()
 let view: EditorView | undefined
+
+/** Refuses what would make the text too large. Changes of others always have to pass. */
+const limit = EditorState.changeFilter.of((tr) => {
+  if (!tr.docChanged || tr.annotation(ySyncAnnotation)) return true
+  const { newDoc, startState } = tr
+  const full =
+    newDoc.length > startState.doc.length &&
+    newDoc.length * 3 > MAX_TEXT && // a character has at most three bytes
+    new TextEncoder().encode(newDoc.toString()).length > MAX_TEXT
+  emit('full', full)
+  return !full
+})
 
 // basicSetup of CodeMirror without its undo history. That one also holds the changes of the
 // other people and would take them back; the undo of yCollab knows only the user's own.
@@ -72,6 +88,7 @@ onMounted(() => {
       doc: props.text.toString(),
       extensions: [
         setup,
+        limit,
         markdown(),
         EditorView.lineWrapping,
         EditorView.contentAttributes.of({ 'aria-label': 'Document text' }),

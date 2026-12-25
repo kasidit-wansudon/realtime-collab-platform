@@ -18,6 +18,7 @@ const JOINED = 4
 const OPEN = 1 // WebSocket.OPEN
 
 const CLOSE_LOST = 1006
+const CLOSE_TOO_LARGE = 1009
 const CLOSE_UNAUTHORIZED = 4401
 const CLOSE_FORBIDDEN = 4403
 const CLOSE_NOT_FOUND = 4404
@@ -30,10 +31,14 @@ const OPENING = 60_000
 const CONFIRM = 15_000
 const CONFIRM_PER_BYTE = 1 / 50
 
+/** The server refuses larger messages (maxMessageSize in hub.go). */
+const MAX_MESSAGE = 16 << 20
+
 /** Once a document has this many stored updates, a browser replaces them by one. */
 const COMPACT_AFTER = 200
 
-export type Status = 'connecting' | 'online' | 'offline' | 'denied'
+/** too-large: the changes can never be saved, so there is no use in connecting again. */
+export type Status = 'connecting' | 'online' | 'offline' | 'denied' | 'too-large'
 
 export interface ProviderOptions {
   url: string
@@ -182,13 +187,14 @@ export class CollabProvider {
 
   private async onClose(code: number) {
     this.disconnect()
-    if (code === CLOSE_FORBIDDEN || code === CLOSE_NOT_FOUND) return this.deny()
+    if (code === CLOSE_FORBIDDEN || code === CLOSE_NOT_FOUND) return this.stop('denied')
+    if (code === CLOSE_TOO_LARGE) return this.stop('too-large')
     this.options.onStatus?.('offline')
 
     if (code === CLOSE_UNAUTHORIZED && !this.renewed) {
       this.renewed = true
       try {
-        if (!(await this.options.renewToken())) return this.deny()
+        if (!(await this.options.renewToken())) return this.stop('denied')
         if (!this.ended && !this.ws) this.connect()
         return
       } catch {
@@ -196,16 +202,16 @@ export class CollabProvider {
         this.renewed = false
       }
     } else if (code === CLOSE_UNAUTHORIZED) {
-      return this.deny()
+      return this.stop('denied')
     }
     if (this.ended) return
     const delay = Math.min(30_000, 500 * 2 ** this.attempts++)
     this.timer = setTimeout(() => this.connect(), delay)
   }
 
-  private deny() {
+  private stop(status: 'denied' | 'too-large') {
     this.ended = true
-    this.options.onStatus?.('denied')
+    this.options.onStatus?.(status)
   }
 
   private onMessage(message: Uint8Array) {
@@ -265,15 +271,18 @@ export class CollabProvider {
       }
       stored.destroy()
       if (updates.length > COMPACT_AFTER) {
-        this.ws?.send(withHeader(SNAPSHOT, Y.encodeStateAsUpdate(doc), last))
+        const snapshot = withHeader(SNAPSHOT, Y.encodeStateAsUpdate(doc), last)
+        if (snapshot.length <= MAX_MESSAGE) this.ws?.send(snapshot)
       }
     }
     this.reportUnsaved()
   }
 
   private sendUpdate(update: Uint8Array) {
-    this.ws?.send(withHeader(UPDATE, update))
     this.unstored++
+    const message = withHeader(UPDATE, update)
+    if (message.length > MAX_MESSAGE) return void this.onClose(CLOSE_TOO_LARGE)
+    this.ws?.send(message)
     this.sent.push(update.length)
     if (this.sent.length === 1) this.expectConfirmation()
   }

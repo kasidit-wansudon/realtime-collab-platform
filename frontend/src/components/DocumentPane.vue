@@ -26,6 +26,8 @@ const content = ref('')
 const status = ref<Status>('connecting')
 const wasOnline = ref(false)
 const unsaved = ref(false)
+/** The last insertion was refused, because the text would be too large. */
+const full = ref(false)
 const people = shallowRef<Person[]>([])
 const preview = ref(window.matchMedia('(min-width: 768px)').matches)
 const showHistory = ref(false)
@@ -60,6 +62,7 @@ const provider = new CollabProvider({
 
 const statusText = computed(() => {
   if (status.value === 'denied') return 'No access'
+  if (status.value === 'too-large') return 'Not saved'
   if (status.value !== 'online') return wasOnline.value ? 'Offline, reconnecting' : 'Connecting'
   if (!props.canEdit) return 'Read only'
   return unsaved.value ? 'Saving' : 'Saved'
@@ -117,10 +120,17 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <p v-if="status === 'too-large'" class="m-4 rounded-lg bg-red-50 px-4 py-2 text-sm text-red-700" role="alert">
+      Your last changes are too large to be saved. Copy what you need and reload the page.
+    </p>
+    <p v-else-if="full" class="m-4 rounded-lg bg-red-50 px-4 py-2 text-sm text-red-700" role="alert">
+      Nothing was inserted: a document can have at most 4 MB of text.
+    </p>
+
     <!-- Computer: side by side. Phone: the preview covers the editor. -->
     <div class="flex-1 min-h-0 flex">
       <div class="flex-1 min-w-0" :class="{ 'hidden md:block': preview }">
-        <Editor v-if="wasOnline" :text="text" :awareness="awareness" :read-only="!canEdit" />
+        <Editor v-if="wasOnline" :text="text" :awareness="awareness" :read-only="!canEdit" @full="full = $event" />
         <p v-else class="p-6 text-sm text-gray-600">Loading the document.</p>
       </div>
       <div v-if="preview" class="flex-1 min-w-0 md:border-l border-gray-200">

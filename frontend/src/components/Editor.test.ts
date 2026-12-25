@@ -10,13 +10,15 @@ let app: App
 let doc: Y.Doc
 let text: Y.Text
 let view: EditorView
+let full: boolean[]
 
 beforeEach(() => {
   doc = new Y.Doc()
   text = doc.getText('content')
   const page = document.createElement('div')
   document.body.append(page)
-  app = createApp(Editor, { text, awareness: new Awareness(doc), readOnly: false })
+  full = []
+  app = createApp(Editor, { text, awareness: new Awareness(doc), readOnly: false, onFull: (now: boolean) => full.push(now) })
   app.mount(page)
   view = EditorView.findFromDOM(page)!
 })
@@ -58,4 +60,21 @@ it('takes back and repeats the own changes', () => {
   expect(text.toString()).toBe('theirs')
   command('historyRedo')
   expect(text.toString()).toBe('mine theirs')
+})
+
+it('refuses an insertion that makes the text too large, but none of others', () => {
+  type('ก'.repeat(1_300_000)) // three bytes each
+  type('ก'.repeat(100_000))
+  expect(text.length).toBe(1_300_000)
+  type('x')
+  expect(full).toEqual([false, true, false])
+
+  remote('ก'.repeat(100_000))
+  type('x')
+  expect(text.length).toBe(1_400_001)
+  expect(view.state.doc.length).toBe(1_400_001)
+  view.dispatch({ changes: { from: 0, to: 100_000 } })
+  type('x')
+  expect(text.length).toBe(1_300_002)
+  expect(full).toEqual([false, true, false, true, false, false])
 })

@@ -300,6 +300,24 @@ describe('CollabProvider', () => {
     expect(c.seen.status).toBe('denied')
   })
 
+  it('stops when a change is too large for the server', async () => {
+    const a = browser()
+    const b = browser()
+    await settle()
+    a.text.insert(0, 'x'.repeat(17 << 20))
+    a.text.insert(0, 'more')
+    await settle(120_000)
+    expect(a.seen).toEqual({ status: 'too-large', unsaved: true })
+    expect(server.updates).toHaveLength(0)
+    expect(server.sockets.size).toBe(1)
+
+    // The server may have a lower limit.
+    server.sockets.forEach((s) => s.drop(1009))
+    await settle(60_000)
+    expect(b.seen.status).toBe('too-large')
+    expect(server.sockets.size).toBe(0)
+  })
+
   it('stops when access ended', async () => {
     const a = browser()
     await settle()
