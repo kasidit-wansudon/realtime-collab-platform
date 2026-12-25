@@ -234,6 +234,34 @@ func TestAccounts(t *testing.T) {
 	assert.Equal(t, "alice", me.Name)
 }
 
+func TestWrongInputIsExplained(t *testing.T) {
+	s := newServer(t)
+	alice := s.register("alice")
+	r, doc := alice.newRoom(false)
+	account := func(email, password, name string) gin.H {
+		return gin.H{"email": email, "password": password, "name": name}
+	}
+	long := strings.Repeat("ก", 201)
+	for _, c := range []struct {
+		path   string
+		body   any
+		status int
+		want   string
+	}{
+		{"/api/auth/register", account("a@b", "password", "A"), 400, "Please enter a complete email address, for example name@example.com."},
+		{"/api/auth/register", account("a@example.com", "short", "A"), 400, "The password must have at least 8 characters."},
+		{"/api/auth/register", account("a@example.com", "password", ""), 400, "The name must not be empty."},
+		{"/api/rooms/" + r.ID + "/documents", gin.H{"title": long}, 400, "The title must not be longer than 200 characters."},
+		{"/api/rooms/" + r.ID + "/documents", gin.H{"title": 5}, 400, "invalid request"},
+		{"/api/rooms/" + r.ID + "/invites", gin.H{"role": "owner"}, 400, "invalid request"},
+		{"/api/documents/" + doc.ID + "/versions", gin.H{"content": strings.Repeat("x", 5<<20)}, 413, "This is too large to be saved."},
+	} {
+		var got struct{ Error string }
+		assert.Equal(t, c.status, alice.call("POST", c.path, c.body, &got), c.want)
+		assert.Equal(t, c.want, got.Error)
+	}
+}
+
 func TestPrivateRoomIsInvisibleToOthers(t *testing.T) {
 	s := newServer(t)
 	alice, eve := s.register("alice"), s.register("eve")

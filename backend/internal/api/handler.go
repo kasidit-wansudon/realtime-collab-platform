@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-playground/validator/v10"
 	"github.com/rs/zerolog/log"
 
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/auth"
@@ -114,13 +115,48 @@ func answer(c *gin.Context, status int, result any, err error) {
 	c.JSON(status, result)
 }
 
-// bind reads the JSON body and answers with 400 if it is not valid.
+// bind reads the JSON body and answers with an error if it is not valid.
 func bind(c *gin.Context, req any) bool {
-	if err := c.ShouldBindJSON(req); err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid request: " + err.Error()})
-		return false
+	err := c.ShouldBindJSON(req)
+	if err == nil {
+		return true
 	}
-	return true
+	status, text := http.StatusBadRequest, "invalid request"
+	var fields validator.ValidationErrors
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &fields):
+		text = explain(fields[0])
+	case errors.As(err, &tooLarge):
+		status, text = http.StatusRequestEntityTooLarge, "This is too large to be saved."
+	}
+	c.AbortWithStatusJSON(status, gin.H{"error": text})
+	return false
+}
+
+// fieldNames has the words that the page uses for the fields people fill in.
+var fieldNames = map[string]string{
+	"Email": "email address", "Password": "password", "Current": "current password", "Name": "name",
+	"Description": "description", "Title": "title", "Code": "recovery code",
+}
+
+// explain says in words for people what is wrong with a field.
+func explain(field validator.FieldError) string {
+	name, ok := fieldNames[field.Field()]
+	if !ok {
+		return "invalid request"
+	}
+	switch field.Tag() {
+	case "required":
+		return "The " + name + " must not be empty."
+	case "email":
+		return "Please enter a complete email address, for example name@example.com."
+	case "min":
+		return "The " + name + " must have at least " + field.Param() + " characters."
+	case "max":
+		return "The " + name + " must not be longer than " + field.Param() + " characters."
+	}
+	return "invalid request"
 }
 
 // --- Accounts ---
