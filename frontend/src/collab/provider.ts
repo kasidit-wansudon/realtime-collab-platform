@@ -1,5 +1,11 @@
 import * as Y from 'yjs'
-import { applyAwarenessUpdate, encodeAwarenessUpdate, removeAwarenessStates, type Awareness } from 'y-protocols/awareness'
+import {
+  applyAwarenessUpdate,
+  encodeAwarenessUpdate,
+  modifyAwarenessUpdate,
+  removeAwarenessStates,
+  type Awareness,
+} from 'y-protocols/awareness'
 
 // Kinds of binary messages; the protocol is described in backend/internal/ws/hub.go.
 const UPDATE = 0
@@ -42,6 +48,38 @@ function withHeader(kind: number, data: Uint8Array, number?: number): Uint8Array
   if (number !== undefined) new DataView(message.buffer).setBigUint64(1, BigInt(number))
   message.set(data, offset)
   return message
+}
+
+type Json = Record<string, unknown> | null | undefined
+
+const isIndex = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0
+
+function cleanPosition(position: Json) {
+  const item = position?.item as Json
+  if (position?.tname !== 'content' || (item && !(isIndex(item.client) && isIndex(item.clock)))) return null
+  return {
+    type: null,
+    tname: 'content',
+    item: item ? { client: item.client, clock: item.clock } : null,
+    assoc: Number(position.assoc) < 0 ? -1 : 0,
+  }
+}
+
+/**
+ * The name and cursor of somebody else, reduced to what the page uses. Everybody who may
+ * read a document can send anything here, and the editor writes the colours into a style.
+ */
+function cleanState(state: Json) {
+  if (!state) return null
+  const user = state.user as Json
+  const cursor = state.cursor as Json
+  const anchor = cleanPosition(cursor?.anchor as Json)
+  const head = cleanPosition(cursor?.head as Json)
+  const color = /^#[0-9a-f]{6}$/i.test(String(user?.color)) ? String(user?.color) : '#4b5563'
+  return {
+    ...(user && { user: { name: String(user.name ?? '').slice(0, 100), color, colorLight: `${color}33` } }),
+    cursor: anchor && head ? { anchor, head } : null,
+  }
 }
 
 /**
@@ -135,9 +173,13 @@ export class CollabProvider {
       case UPDATE:
         Y.applyUpdate(doc, message.subarray(9), this)
         break
-      case AWARENESS:
-        applyAwarenessUpdate(awareness, message.subarray(1), this)
+      case AWARENESS: {
+        const own = awareness.getLocalState()
+        applyAwarenessUpdate(awareness, modifyAwarenessUpdate(message.subarray(1), cleanState), this)
+        // Nobody else speaks for this browser. Setting it again corrects it for the others too.
+        if (awareness.getLocalState() !== own) awareness.setLocalState(own)
         break
+      }
       case SYNC:
         this.onSync(message)
         break

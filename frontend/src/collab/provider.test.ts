@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Awareness } from 'y-protocols/awareness'
+import { Awareness, encodeAwarenessUpdate } from 'y-protocols/awareness'
 import * as Y from 'yjs'
 import { CollabProvider, type ProviderOptions, type Status } from './provider'
 
@@ -200,6 +200,43 @@ describe('CollabProvider', () => {
     b.provider.destroy()
     await settle()
     expect(names()).toEqual(['Alice'])
+  })
+
+  it('does not trust what others say about themselves', async () => {
+    const a = browser()
+    const b = browser()
+    const color = '#2563eb'
+    a.awareness.setLocalStateField('user', { name: 'Alice', color, colorLight: `${color}33` })
+    a.text.insert(0, 'hello')
+    await settle()
+
+    const at = (index: number) => JSON.parse(JSON.stringify(Y.createRelativePositionFromTypeIndex(b.text, index))) as object
+    const good = { user: { name: 'Bob', color, colorLight: `${color}33` }, cursor: { anchor: at(1), head: at(5) } }
+    b.awareness.setLocalState(good)
+    await settle()
+    const seen = () => a.awareness.getStates().get(b.doc.clientID)
+    expect(seen()).toEqual(good)
+
+    const css = 'red;position:fixed;inset:0;background-image:url(http://elsewhere/)'
+    b.awareness.setLocalState({
+      user: { name: 'x'.repeat(5000), color: css, colorLight: css },
+      cursor: { anchor: { ...at(1), item: { client: a.doc.clientID, clock: -1 } }, head: at(5) },
+      more: 'x'.repeat(5000),
+    })
+    await settle()
+    expect(seen()).toEqual({ user: { name: 'x'.repeat(100), color: '#4b5563', colorLight: '#4b556333' }, cursor: null })
+
+    // Bob claims to be Alice.
+    const forged = new Awareness(new Y.Doc())
+    forged.states.set(a.doc.clientID, { user: { name: 'Eve' } })
+    forged.meta.set(a.doc.clientID, { clock: 100, lastUpdated: 0 })
+    const update = encodeAwarenessUpdate(forged, [a.doc.clientID])
+    server.sockets.forEach((s) => s.deliver(new Uint8Array([1, ...update])))
+    await settle()
+    for (const { awareness } of [a, b]) {
+      expect(awareness.getStates().get(a.doc.clientID)?.user).toEqual({ name: 'Alice', color, colorLight: `${color}33` })
+    }
+    forged.destroy()
   })
 
   it('renews an expired token once and gives up when that fails', async () => {
