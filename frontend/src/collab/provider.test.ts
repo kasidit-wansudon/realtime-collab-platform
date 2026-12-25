@@ -1,0 +1,223 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Awareness } from 'y-protocols/awareness'
+import * as Y from 'yjs'
+import { CollabProvider, type ProviderOptions, type Status } from './provider'
+
+/** Stands in for the Go server: keeps updates and relays messages like ws.Hub. */
+class FakeServer {
+  updates: { seq: number; data: Uint8Array }[] = []
+  sockets = new Set<FakeSocket>()
+  tokens = new Set(['good'])
+  up = true
+  private seq = 0
+
+  receive(from: FakeSocket, data: string | Uint8Array) {
+    if (typeof data === 'string') {
+      const { token } = JSON.parse(data) as { token: string }
+      if (!this.tokens.has(token)) return from.drop(4401)
+      const parts = this.updates.map(({ data }) => {
+        const part = new Uint8Array(4 + data.length)
+        new DataView(part.buffer).setUint32(0, data.length)
+        part.set(data, 4)
+        return part
+      })
+      from.deliver(this.message(2, this.updates.at(-1)?.seq ?? 0, ...parts))
+      this.sockets.forEach((s) => s.deliver(new Uint8Array([4])))
+      this.sockets.add(from)
+      return
+    }
+    const others = [...this.sockets].filter((s) => s !== from)
+    if (data[0] === 1) others.forEach((s) => s.deliver(data.slice()))
+    if (data[0] === 0) {
+      const update = data.slice(1)
+      this.updates.push({ seq: ++this.seq, data: update })
+      from.deliver(this.message(3, this.seq))
+      others.forEach((s) => s.deliver(this.message(0, this.seq, update)))
+    }
+    if (data[0] === 2) {
+      const upTo = Number(new DataView(data.buffer).getBigUint64(1))
+      this.updates = [{ seq: upTo, data: data.slice(9) }, ...this.updates.filter((u) => u.seq > upTo)]
+    }
+  }
+
+  private message(kind: number, seq: number, ...parts: Uint8Array[]) {
+    const head = new Uint8Array(9)
+    head[0] = kind
+    new DataView(head.buffer).setBigUint64(1, BigInt(seq))
+    return new Uint8Array([head, ...parts].flatMap((p) => [...p]))
+  }
+
+  text() {
+    const doc = new Y.Doc()
+    this.updates.forEach((u) => Y.applyUpdate(doc, u.data))
+    return doc.getText('content').toString()
+  }
+}
+
+let server: FakeServer
+
+class FakeSocket {
+  binaryType = ''
+  onopen?: () => void
+  onmessage?: (e: { data: ArrayBuffer }) => void
+  onclose?: (e: { code: number }) => void
+  private open = false
+
+  constructor() {
+    setTimeout(() => {
+      if (!server.up) return this.drop(1006)
+      this.open = true
+      this.onopen?.()
+    })
+  }
+  send(data: string | Uint8Array) {
+    if (this.open) server.receive(this, data)
+  }
+  deliver(data: Uint8Array) {
+    setTimeout(() => this.open && this.onmessage?.({ data: data.slice().buffer as ArrayBuffer }))
+  }
+  drop(code: number) {
+    this.open = false
+    server.sockets.delete(this)
+    setTimeout(() => this.onclose?.({ code }))
+  }
+  close() {
+    this.drop(1000)
+  }
+}
+
+function browser(extra: Partial<ProviderOptions> = {}) {
+  const doc = new Y.Doc()
+  const awareness = new Awareness(doc)
+  const text = doc.getText('content')
+  const seen: { status: Status; unsaved: boolean } = { status: 'connecting', unsaved: false }
+  const provider = new CollabProvider({
+    url: 'ws://test/ws',
+    documentId: 'd',
+    canEdit: true,
+    doc,
+    awareness,
+    getToken: () => 'good',
+    renewToken: async () => 'good',
+    onStatus: (s) => (seen.status = s),
+    onUnsaved: (u) => (seen.unsaved = u),
+    WebSocketClass: FakeSocket as unknown as new (url: string) => WebSocket,
+    ...extra,
+  })
+  return { doc, awareness, text, provider, seen }
+}
+
+const settle = (ms = 50) => vi.advanceTimersByTimeAsync(ms)
+
+function cutNetwork() {
+  server.up = false
+  server.sockets.forEach((s) => s.drop(1006))
+}
+
+describe('CollabProvider', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    server = new FakeServer()
+  })
+  afterEach(() => vi.useRealTimers())
+
+  it('shows edits in the other browser and gives them to later ones', async () => {
+    const a = browser()
+    const b = browser()
+    await settle()
+    a.text.insert(0, 'hello')
+    expect(a.seen.unsaved).toBe(true)
+    await settle()
+    expect(a.seen).toEqual({ status: 'online', unsaved: false })
+    expect(b.text.toString()).toBe('hello')
+    const c = browser()
+    await settle()
+    expect(c.text.toString()).toBe('hello')
+  })
+
+  it('merges edits made offline on both sides', async () => {
+    const a = browser()
+    const b = browser()
+    await settle()
+    a.text.insert(0, 'one two three')
+    await settle()
+
+    cutNetwork()
+    await settle()
+    expect(a.seen.status).toBe('offline')
+    a.text.insert(0, 'A ')
+    a.text.insert(2, '! ')
+    b.text.delete(3, 4) // "one three"
+    expect(b.seen.unsaved).toBe(true)
+
+    server.up = true
+    a.provider.reconnect()
+    b.provider.reconnect()
+    await settle(1000)
+    expect(a.text.toString()).toBe('A ! one three')
+    expect(b.text.toString()).toBe('A ! one three')
+    expect(server.text()).toBe('A ! one three')
+    expect([a.seen.unsaved, b.seen.unsaved]).toEqual([false, false])
+  })
+
+  it('sends nothing when there is nothing new', async () => {
+    const a = browser()
+    await settle()
+    a.text.insert(0, 'x')
+    a.text.delete(0, 1)
+    await settle()
+    const stored = server.updates.length
+    cutNetwork()
+    server.up = true
+    await settle(5000)
+    expect(a.seen.status).toBe('online')
+    expect(server.updates).toHaveLength(stored)
+  })
+
+  it('compacts a long list of updates without changing the text', async () => {
+    const a = browser()
+    await settle()
+    for (let i = 0; i < 250; i++) a.text.insert(a.text.length, String(i % 10))
+    await settle()
+    expect(server.updates).toHaveLength(250)
+    browser()
+    await settle()
+    expect(server.updates).toHaveLength(1)
+    expect(server.text()).toBe(a.text.toString())
+  })
+
+  it('shows who is there and forgets those who leave', async () => {
+    const a = browser()
+    const b = browser()
+    a.awareness.setLocalStateField('user', { name: 'Alice' })
+    b.awareness.setLocalStateField('user', { name: 'Bob' })
+    await settle()
+    const names = () => [...a.awareness.getStates().values()].map((s) => (s.user as { name: string }).name).sort()
+    expect(names()).toEqual(['Alice', 'Bob'])
+    b.provider.destroy()
+    await settle()
+    expect(names()).toEqual(['Alice'])
+  })
+
+  it('renews an expired token once and gives up when that fails', async () => {
+    let token = 'old'
+    const a = browser({ getToken: () => token, renewToken: async () => (token = 'good') })
+    await settle()
+    expect(a.seen.status).toBe('online')
+
+    const b = browser({ getToken: () => 'old', renewToken: async () => null })
+    const c = browser({ getToken: () => 'old', renewToken: async () => 'old' })
+    await settle(5000)
+    expect(b.seen.status).toBe('denied')
+    expect(c.seen.status).toBe('denied')
+  })
+
+  it('stops when access ended', async () => {
+    const a = browser()
+    await settle()
+    server.sockets.forEach((s) => s.drop(4404))
+    await settle(60_000)
+    expect(a.seen.status).toBe('denied')
+    expect(server.sockets.size).toBe(0)
+  })
+})

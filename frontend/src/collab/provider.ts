@@ -1,0 +1,213 @@
+import * as Y from 'yjs'
+import { applyAwarenessUpdate, encodeAwarenessUpdate, removeAwarenessStates, type Awareness } from 'y-protocols/awareness'
+
+// Kinds of binary messages; the protocol is described in backend/internal/ws/hub.go.
+const UPDATE = 0
+const AWARENESS = 1
+const SNAPSHOT = 2
+const SYNC = 2
+const STORED = 3
+const JOINED = 4
+
+const CLOSE_UNAUTHORIZED = 4401
+const CLOSE_FORBIDDEN = 4403
+const CLOSE_NOT_FOUND = 4404
+
+/** Once a document has this many stored updates, a browser replaces them by one. */
+const COMPACT_AFTER = 200
+
+export type Status = 'connecting' | 'online' | 'offline' | 'denied'
+
+export interface ProviderOptions {
+  url: string
+  documentId: string
+  canEdit: boolean
+  doc: Y.Doc
+  awareness: Awareness
+  getToken: () => string | null
+  /** Returns a new token, or null when the user has to sign in again. */
+  renewToken: () => Promise<string | null>
+  onStatus?: (status: Status) => void
+  /** Called with true while there are changes that the server has not stored. */
+  onUnsaved?: (unsaved: boolean) => void
+  WebSocketClass?: new (url: string) => WebSocket
+}
+
+function withHeader(kind: number, data: Uint8Array, number?: number): Uint8Array<ArrayBuffer> {
+  const offset = number === undefined ? 1 : 9
+  const message = new Uint8Array(offset + data.length)
+  message[0] = kind
+  if (number !== undefined) new DataView(message.buffer).setBigUint64(1, BigInt(number))
+  message.set(data, offset)
+  return message
+}
+
+/**
+ * Keeps a Yjs document in step with the server. Changes made while offline stay in
+ * the document and are sent after the next connection.
+ */
+export class CollabProvider {
+  private ws: WebSocket | null = null
+  private synced = false
+  private unstored = 0
+  private unsaved = false
+  private attempts = 0
+  private timer: ReturnType<typeof setTimeout> | undefined
+  private renewed = false
+  private ended = false
+
+  constructor(private readonly options: ProviderOptions) {
+    options.doc.on('update', this.onDocUpdate)
+    options.awareness.on('update', this.onAwarenessUpdate)
+    this.connect()
+  }
+
+  /** Try again now, for example because the network is back. */
+  reconnect() {
+    if (this.ended || this.ws) return
+    clearTimeout(this.timer)
+    this.attempts = 0
+    this.connect()
+  }
+
+  destroy() {
+    // Tells the others that this cursor is gone, so it has to happen before closing.
+    removeAwarenessStates(this.options.awareness, [this.options.doc.clientID], 'local')
+    this.ended = true
+    clearTimeout(this.timer)
+    this.options.doc.off('update', this.onDocUpdate)
+    this.options.awareness.off('update', this.onAwarenessUpdate)
+    this.ws?.close()
+    this.ws = null
+  }
+
+  private connect() {
+    this.options.onStatus?.('connecting')
+    const ws = new (this.options.WebSocketClass ?? WebSocket)(this.options.url)
+    ws.binaryType = 'arraybuffer'
+    this.ws = ws
+    ws.onopen = () => ws.send(JSON.stringify({ token: this.options.getToken(), document: this.options.documentId }))
+    ws.onmessage = (event: MessageEvent) => {
+      if (this.ws === ws) this.onMessage(new Uint8Array(event.data as ArrayBuffer))
+    }
+    ws.onclose = (event: CloseEvent) => {
+      if (this.ws === ws) void this.onClose(event.code)
+    }
+  }
+
+  private async onClose(code: number) {
+    this.ws = null
+    this.synced = false
+    const { awareness, doc } = this.options
+    removeAwarenessStates(awareness, [...awareness.getStates().keys()].filter((id) => id !== doc.clientID), this)
+
+    if (code === CLOSE_FORBIDDEN || code === CLOSE_NOT_FOUND) return this.deny()
+    this.options.onStatus?.('offline')
+
+    if (code === CLOSE_UNAUTHORIZED && !this.renewed) {
+      this.renewed = true
+      try {
+        if (!(await this.options.renewToken())) return this.deny()
+        if (!this.ended && !this.ws) this.connect()
+        return
+      } catch {
+        // The server cannot be reached: try again later like after any lost connection.
+        this.renewed = false
+      }
+    } else if (code === CLOSE_UNAUTHORIZED) {
+      return this.deny()
+    }
+    if (this.ended) return
+    const delay = Math.min(30_000, 500 * 2 ** this.attempts++)
+    this.timer = setTimeout(() => this.connect(), delay)
+  }
+
+  private deny() {
+    this.ended = true
+    this.options.onStatus?.('denied')
+  }
+
+  private onMessage(message: Uint8Array) {
+    const { doc, awareness } = this.options
+    switch (message[0]) {
+      case UPDATE:
+        Y.applyUpdate(doc, message.subarray(9), this)
+        break
+      case AWARENESS:
+        applyAwarenessUpdate(awareness, message.subarray(1), this)
+        break
+      case SYNC:
+        this.onSync(message)
+        break
+      case STORED:
+        this.unstored--
+        this.reportUnsaved()
+        break
+      case JOINED:
+        this.sendAwareness([doc.clientID])
+        break
+    }
+  }
+
+  private onSync(message: Uint8Array) {
+    const { doc, canEdit } = this.options
+    const view = new DataView(message.buffer, message.byteOffset, message.byteLength)
+    const last = Number(view.getBigUint64(1))
+    const updates: Uint8Array[] = []
+    for (let at = 9; at < message.length; ) {
+      const length = view.getUint32(at)
+      updates.push(message.subarray(at + 4, at + 4 + length))
+      at += 4 + length
+    }
+
+    doc.transact(() => updates.forEach((update) => Y.applyUpdate(doc, update, this)), this)
+    this.synced = true
+    this.attempts = 0
+    this.renewed = false
+    this.unstored = 0
+    this.options.onStatus?.('online')
+    this.sendAwareness([doc.clientID])
+
+    if (canEdit) {
+      // Send what the server does not have: everything typed while offline.
+      const stored = new Y.Doc()
+      updates.forEach((update) => Y.applyUpdate(stored, update))
+      if (!Y.equalSnapshots(Y.snapshot(stored), Y.snapshot(doc))) {
+        this.sendUpdate(Y.encodeStateAsUpdate(doc, Y.encodeStateVector(stored)))
+      }
+      stored.destroy()
+      if (updates.length > COMPACT_AFTER) {
+        this.ws?.send(withHeader(SNAPSHOT, Y.encodeStateAsUpdate(doc), last))
+      }
+    }
+    this.reportUnsaved()
+  }
+
+  private sendUpdate(update: Uint8Array) {
+    this.ws?.send(withHeader(UPDATE, update))
+    this.unstored++
+  }
+
+  private sendAwareness(clients: number[]) {
+    if (this.synced) this.ws?.send(withHeader(AWARENESS, encodeAwarenessUpdate(this.options.awareness, clients)))
+  }
+
+  private onDocUpdate = (update: Uint8Array, origin: unknown) => {
+    if (origin === this || !this.options.canEdit) return
+    if (this.synced) this.sendUpdate(update)
+    else this.unstored++ // sent as one update after the next sync
+    this.reportUnsaved()
+  }
+
+  private onAwarenessUpdate = (change: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) => {
+    if (origin === 'local') this.sendAwareness([...change.added, ...change.updated, ...change.removed])
+  }
+
+  private reportUnsaved() {
+    const unsaved = this.unstored > 0
+    if (unsaved !== this.unsaved) {
+      this.unsaved = unsaved
+      this.options.onUnsaved?.(unsaved)
+    }
+  }
+}

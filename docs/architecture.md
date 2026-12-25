@@ -1,88 +1,53 @@
 # Architecture
 
-## System Overview
-
-The Realtime Collab Platform is a full-stack application enabling real-time collaborative document editing. It uses WebSocket connections for low-latency communication and CRDTs (Conflict-free Replicated Data Types) via Yjs for conflict-free data synchronization.
-
-## Architecture Diagram
-
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        Frontend (Vue 3)                        │
-│  ┌─────────┐  ┌──────────┐  ┌───────────┐  ┌───────────────┐  │
-│  │ Editor  │  │ Presence │  │  Sidebar  │  │ MD Preview    │  │
-│  └────┬────┘  └────┬─────┘  └─────┬─────┘  └───────────────┘  │
-│       │            │              │                              │
-│  ┌────┴────────────┴──────────────┴─────┐                      │
-│  │           Pinia Store Layer          │                      │
-│  │  (auth, room, editor)               │                      │
-│  └────────────────┬─────────────────────┘                      │
-│                   │                                             │
-│  ┌────────────────┴─────────────────────┐                      │
-│  │  WebSocket Client (auto-reconnect)   │                      │
-│  │  + Yjs CRDT Provider                 │                      │
-│  └────────────────┬─────────────────────┘                      │
-└───────────────────┼─────────────────────────────────────────────┘
-                    │ WebSocket / HTTP
-┌───────────────────┼─────────────────────────────────────────────┐
-│                   │       Backend (Go + Gin)                    │
-│  ┌────────────────┴─────────────────────┐                      │
-│  │       WebSocket Hub                  │                      │
-│  │  (goroutine per connection)          │                      │
-│  └──┬───────────┬───────────┬───────────┘                      │
-│     │           │           │                                   │
-│  ┌──┴──┐  ┌────┴────┐  ┌──┴──────┐  ┌──────────┐             │
-│  │Auth │  │  Room   │  │  CRDT   │  │ Storage  │             │
-│  │(JWT)│  │ Manager │  │ Engine  │  │  (S3)    │             │
-│  └──┬──┘  └────┬────┘  └────┬────┘  └────┬─────┘             │
-│     │          │             │             │                    │
-└─────┼──────────┼─────────────┼─────────────┼────────────────────┘
-      │          │             │             │
-┌─────┼──────────┼─────────────┼─────────────┼────────────────────┐
-│     │     ┌────┴────┐  ┌────┴────┐  ┌─────┴─────┐             │
-│     │     │ Postgres│  │  Redis  │  │   MinIO   │             │
-│     │     │  (data) │  │(pub/sub)│  │   (S3)    │             │
-│     │     └─────────┘  └─────────┘  └───────────┘             │
-│                    Infrastructure                               │
-└─────────────────────────────────────────────────────────────────┘
+Browser                                   Go server
+┌───────────────────────────┐             ┌──────────────────────────────┐
+│ Vue views, Pinia stores   │── REST ────►│ api    routes, answers       │
+│                           │             │ auth   accounts, tokens      │
+│ CodeMirror ◄─► Yjs text   │             │ room   rooms and rights      │
+│                 │         │             │                              │
+│          CollabProvider   │◄─ WebSocket►│ ws     one hub for all docs  │
+└───────────────────────────┘             │ crdt   list of updates       │
+                                          │ store  SQLite file           │
+                                          └──────────────────────────────┘
 ```
 
-## Key Design Decisions
+## Editing
 
-### CRDT-based Conflict Resolution
-We use Yjs, a CRDT implementation, to handle concurrent edits. This means:
-- No server-side operational transformation needed
-- Offline editing support (changes merge when reconnected)
-- Guaranteed convergence across all clients
+The text of a document is a [Yjs](https://yjs.dev) `Y.Text`. Every change produces a small binary update. Updates can be applied in any order, and twice, with the same result; that is what makes merging free of conflicts.
 
-### WebSocket Hub Pattern
-The Go backend uses a hub-and-spoke pattern for WebSocket management:
-- One goroutine per connection (read + write pumps)
-- Central hub manages room subscriptions
-- Redis pub/sub enables horizontal scaling across multiple server instances
+The server uses this property and never looks into an update. A document on the server is the list of its updates:
 
-### State Management
-- **Frontend**: Pinia stores provide reactive state for auth, rooms, and editor content
-- **Backend**: In-memory maps for development, PostgreSQL for persistence
+1. A browser connects to `/ws` and sends its access token and the document ID.
+2. The server checks the rights and sends all stored updates.
+3. The browser applies them, compares the result with its own copy and sends what the server lacks. This is how changes made offline get through.
+4. From then on every change goes to the server, which stores it, confirms it ("Saved" in the page) and passes it to the other browsers.
 
-### Authentication Flow
-1. User authenticates via email/password or Google OAuth2
-2. Server issues JWT access token (24h) + refresh token (7d)
-3. WebSocket connections authenticated via query parameter token
-4. JWT middleware protects all REST API endpoints
+The list would grow forever. So a browser that receives more than 200 updates sends back one update that contains them all, and the server replaces the old ones. Updates that arrive in the meantime have a higher number and stay.
 
-## Data Flow
+Storing and sending happen under one lock. Therefore a browser gets each update either in the first list or as a message after it, never neither.
 
-### Document Edit Flow
-1. User types in editor → local Yjs document updated
-2. Yjs generates update → sent via WebSocket to server
-3. Server broadcasts update to all room clients via Hub
-4. Server publishes to Redis for cross-instance delivery
-5. Other clients apply update to their local Yjs document
-6. Periodic snapshots saved to PostgreSQL for persistence
+Cursors and names use the awareness protocol of Yjs. The server passes these messages on and does not store them. The names in them come from the browsers, so a member could show a false name next to a cursor; the authors of saved versions come from the server and cannot be faked.
 
-### Presence Flow
-1. Client connects → server adds to room client list
-2. Server broadcasts updated presence to all room clients
-3. Cursor movements sent as lightweight WebSocket messages
-4. Client disconnect → presence removed, broadcast updated
+The exact messages are described at the top of [`backend/internal/ws/hub.go`](../backend/internal/ws/hub.go).
+
+## Rights
+
+| | read | edit, documents, versions | rename or delete room, invite, remove members |
+|---|---|---|---|
+| Owner | yes | yes | yes |
+| Editor | yes | yes | no |
+| Viewer | yes | no | no |
+| Visitor of a public room | yes, without the member list | no | no |
+| Everyone else | the room looks as if it did not exist | no | no |
+
+All checks are in `internal/room`, used by the REST API and the WebSocket. When rights end (member removed, room made private or deleted) open connections are closed at once.
+
+## Accounts
+
+Passwords are stored as bcrypt hashes. Signing in gives an access token (24 hours) and a refresh token (7 days), both signed with a key that is created on first start and kept in the database, or with `JWT_SECRET` if set. Tokens cannot be revoked one by one: changing the key signs everybody out.
+
+## Limits
+
+One server process. The hub is in memory and SQLite is a file next to it; running several servers would need a shared database and a message channel between them. A single WebSocket message may have 16 MB.

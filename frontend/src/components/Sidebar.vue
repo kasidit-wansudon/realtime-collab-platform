@@ -1,105 +1,107 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { useRoom } from '@/composables/useRoom'
-import { useAuth } from '@/composables/useAuth'
-import UserPresence from './UserPresence.vue'
+import { onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { errorText } from '@/api'
+import { useAuthStore } from '@/stores/auth'
+import { useRoomStore } from '@/stores/room'
+import ModalDialog from './ModalDialog.vue'
 
-const { rooms, loading, loadRooms, createRoom } = useRoom()
-const { user, logout } = useAuth()
+const open = defineModel<boolean>('open', { default: false })
 
-const showCreateModal = ref(false)
-const newRoomName = ref('')
-const newRoomDesc = ref('')
-const newRoomPublic = ref(false)
+const auth = useAuthStore()
+const store = useRoomStore()
+const router = useRouter()
 
-loadRooms()
+const creating = ref(false)
+const name = ref('')
+const description = ref('')
+const isPublic = ref(false)
+const error = ref('')
 
-async function handleCreateRoom() {
-  if (!newRoomName.value) return
-  await createRoom(newRoomName.value, newRoomDesc.value, newRoomPublic.value)
-  showCreateModal.value = false
-  newRoomName.value = ''
-  newRoomDesc.value = ''
-  newRoomPublic.value = false
+onMounted(async () => {
+  try {
+    await store.fetchRooms()
+  } catch (e) {
+    error.value = errorText(e)
+  }
+})
+
+function startCreating() {
+  name.value = description.value = error.value = ''
+  isPublic.value = false
+  creating.value = true
+}
+
+async function createRoom() {
+  if (!name.value.trim()) return
+  try {
+    const room = await store.createRoom(name.value.trim(), description.value.trim(), isPublic.value)
+    creating.value = open.value = false
+    await router.push(`/rooms/${room.id}`)
+  } catch (e) {
+    error.value = errorText(e)
+  }
+}
+
+async function logout() {
+  auth.logout()
+  await router.push('/login')
 }
 </script>
 
 <template>
-  <aside class="w-64 bg-gray-900 text-white flex flex-col h-full">
-    <!-- Header -->
+  <div v-if="open" class="fixed inset-0 z-30 bg-black/50 md:hidden" @click="open = false"></div>
+  <aside
+    class="fixed inset-y-0 left-0 z-40 w-64 shrink-0 bg-gray-900 text-white flex flex-col transition-transform md:static md:visible md:translate-x-0"
+    :class="open ? 'visible' : 'invisible -translate-x-full'"
+  >
     <div class="p-4 border-b border-gray-700">
-      <h1 class="text-lg font-bold">Collab Platform</h1>
-      <UserPresence />
+      <router-link to="/" class="text-lg font-bold" @click="open = false">Realtime Collab</router-link>
     </div>
 
-    <!-- Rooms list -->
-    <div class="flex-1 overflow-y-auto p-3">
-      <div class="flex items-center justify-between mb-3">
+    <nav class="flex-1 overflow-y-auto p-3">
+      <div class="flex items-center justify-between mb-2">
         <span class="text-xs font-semibold text-gray-400 uppercase tracking-wide">Rooms</span>
-        <button
-          class="text-xs text-primary-400 hover:text-primary-300"
-          @click="showCreateModal = true"
-        >
-          + New
-        </button>
+        <button class="text-sm text-primary-300 hover:text-primary-200 px-2 py-1" @click="startCreating">+ New</button>
       </div>
-
-      <div v-if="loading" class="text-sm text-gray-500">Loading...</div>
-
+      <p v-if="error && !creating" class="text-sm text-red-300">{{ error }}</p>
       <router-link
-        v-for="room in rooms"
+        v-for="room in store.rooms"
         :key="room.id"
-        :to="`/editor/${room.id}`"
-        class="block px-3 py-2 rounded-lg mb-1 text-sm text-gray-300 hover:bg-gray-800 hover:text-white transition-colors"
-        active-class="bg-gray-800 text-white"
+        :to="`/rooms/${room.id}`"
+        class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg mb-1 text-sm text-gray-300 hover:bg-gray-800 hover:text-white transition-colors"
+        :class="{ 'bg-gray-800 text-white': $route.params.roomId === room.id }"
+        @click="open = false"
       >
-        <div class="flex items-center">
-          <span class="mr-2">{{ room.is_public ? '🌐' : '🔒' }}</span>
-          {{ room.name }}
-        </div>
+        <span class="truncate">{{ room.name }}</span>
+        <span v-if="room.is_public" class="text-xs text-gray-400">public</span>
       </router-link>
-    </div>
+    </nav>
 
-    <!-- User info -->
-    <div class="p-3 border-t border-gray-700">
-      <div class="flex items-center justify-between">
-        <span class="text-sm text-gray-400 truncate">{{ user?.email || 'Guest' }}</span>
-        <button class="text-xs text-gray-500 hover:text-gray-300" @click="logout">
-          Logout
-        </button>
-      </div>
+    <div class="p-3 border-t border-gray-700 flex items-center justify-between gap-2">
+      <span class="text-sm text-gray-300 truncate" :title="auth.user?.email">{{ auth.user?.name }}</span>
+      <button class="text-sm text-gray-400 hover:text-gray-200 px-2 py-1" @click="logout">Sign out</button>
     </div>
-
-    <!-- Create Room Modal -->
-    <Teleport to="body">
-      <div
-        v-if="showCreateModal"
-        class="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
-        @click.self="showCreateModal = false"
-      >
-        <div class="bg-white rounded-xl p-6 w-96 text-gray-900">
-          <h2 class="text-lg font-bold mb-4">Create Room</h2>
-          <input
-            v-model="newRoomName"
-            placeholder="Room name"
-            class="input-field mb-3"
-            @keydown.enter="handleCreateRoom"
-          />
-          <input
-            v-model="newRoomDesc"
-            placeholder="Description (optional)"
-            class="input-field mb-3"
-          />
-          <label class="flex items-center mb-4 text-sm">
-            <input v-model="newRoomPublic" type="checkbox" class="mr-2" />
-            Public room
-          </label>
-          <div class="flex justify-end space-x-2">
-            <button class="btn-secondary" @click="showCreateModal = false">Cancel</button>
-            <button class="btn-primary" @click="handleCreateRoom">Create</button>
-          </div>
-        </div>
-      </div>
-    </Teleport>
   </aside>
+
+  <ModalDialog v-if="creating" title="New room" @close="creating = false">
+    <form class="space-y-3" @submit.prevent="createRoom">
+      <p v-if="error" class="text-sm text-red-600">{{ error }}</p>
+      <label class="block text-sm font-medium text-gray-700">
+        Name
+        <input v-model="name" class="input-field mt-1" maxlength="100" required />
+      </label>
+      <label class="block text-sm font-medium text-gray-700">
+        Description (optional)
+        <input v-model="description" class="input-field mt-1" maxlength="1000" />
+      </label>
+      <label class="flex items-center gap-2 text-sm">
+        <input v-model="isPublic" type="checkbox" />
+        Public: everyone with an account can read it
+      </label>
+      <div class="flex justify-end pt-2">
+        <button class="btn-primary">Create room</button>
+      </div>
+    </form>
+  </ModalDialog>
 </template>

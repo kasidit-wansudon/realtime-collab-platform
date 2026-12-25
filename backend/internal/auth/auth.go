@@ -1,7 +1,9 @@
+// Package auth manages accounts, passwords and tokens.
 package auth
 
 import (
-	"fmt"
+	"database/sql"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -9,156 +11,174 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
-	"golang.org/x/oauth2"
-	"golang.org/x/oauth2/google"
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/models"
 )
 
-// OAuthConfig holds OAuth2 provider settings.
-type OAuthConfig struct {
-	GoogleClientID     string
-	GoogleClientSecret string
-	RedirectURL        string
-}
+const (
+	accessLifetime  = 24 * time.Hour
+	refreshLifetime = 7 * 24 * time.Hour
 
-// Claims represents JWT claims.
+	kindAccess  = "access"
+	kindRefresh = "refresh"
+)
+
+var (
+	// ErrEmailTaken is returned when an account with the address exists.
+	ErrEmailTaken = errors.New("email is already registered")
+	// ErrBadCredentials does not tell whether the address or the password is wrong.
+	ErrBadCredentials = errors.New("wrong email or password")
+	// ErrInvalidToken is returned for tokens that are forged, expired or of the wrong kind.
+	ErrInvalidToken = errors.New("invalid or expired token")
+)
+
+// Claims is the content of a token. The subject is the user ID.
 type Claims struct {
-	UserID string `json:"user_id"`
-	Email  string `json:"email"`
-	Name   string `json:"name"`
+	Kind string `json:"kind"`
 	jwt.RegisteredClaims
 }
 
-// Service handles authentication operations.
+// Tokens is what a user gets after signing in.
+type Tokens struct {
+	Access  string `json:"token"`
+	Refresh string `json:"refresh_token"`
+}
+
+// Service handles accounts and tokens.
 type Service struct {
-	jwtSecret    string
-	googleOAuth  *oauth2.Config
+	db     *sql.DB
+	secret []byte
+	cost   int
+	dummy  []byte // compared when the address is unknown, so that both cases take equally long
 }
 
-// NewService creates a new auth service.
-func NewService(jwtSecret string, oauthCfg OAuthConfig) *Service {
-	var googleCfg *oauth2.Config
-	if oauthCfg.GoogleClientID != "" {
-		googleCfg = &oauth2.Config{
-			ClientID:     oauthCfg.GoogleClientID,
-			ClientSecret: oauthCfg.GoogleClientSecret,
-			RedirectURL:  oauthCfg.RedirectURL,
-			Scopes:       []string{"openid", "profile", "email"},
-			Endpoint:     google.Endpoint,
-		}
+// NewService creates an auth service. cost is the bcrypt cost.
+func NewService(db *sql.DB, secret string, cost int) (*Service, error) {
+	if secret == "" {
+		return nil, errors.New("the token secret must not be empty")
 	}
-
-	return &Service{
-		jwtSecret:   jwtSecret,
-		googleOAuth: googleCfg,
-	}
-}
-
-// GenerateToken creates a JWT token for a user.
-func (s *Service) GenerateToken(userID, email, name string) (string, error) {
-	claims := &Claims{
-		UserID: userID,
-		Email:  email,
-		Name:   name,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(24 * time.Hour)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-			ID:        uuid.New().String(),
-		},
-	}
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString([]byte(s.jwtSecret))
-}
-
-// GenerateRefreshToken creates a long-lived refresh token.
-func (s *Service) GenerateRefreshToken(userID string) (string, error) {
-	claims := &Claims{
-		UserID: userID,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(7 * 24 * time.Hour)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-			ID:        uuid.New().String(),
-		},
-	}
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString([]byte(s.jwtSecret))
-}
-
-// ValidateToken validates a JWT token and returns the claims.
-func (s *Service) ValidateToken(tokenString string) (*Claims, error) {
-	token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return []byte(s.jwtSecret), nil
-	})
-
+	dummy, err := bcrypt.GenerateFromPassword([]byte("no such user"), cost)
 	if err != nil {
 		return nil, err
 	}
-
-	if claims, ok := token.Claims.(*Claims); ok && token.Valid {
-		return claims, nil
-	}
-
-	return nil, fmt.Errorf("invalid token")
+	return &Service{db: db, secret: []byte(secret), cost: cost, dummy: dummy}, nil
 }
 
-// GetGoogleAuthURL returns the Google OAuth2 authorization URL.
-func (s *Service) GetGoogleAuthURL(state string) string {
-	if s.googleOAuth == nil {
-		return ""
+// Register creates an account.
+func (s *Service) Register(email, password, name string) (*models.User, error) {
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), s.cost)
+	if err != nil {
+		return nil, err
 	}
-	return s.googleOAuth.AuthCodeURL(state)
+	user := &models.User{
+		ID:        uuid.NewString(),
+		Email:     strings.TrimSpace(email),
+		Name:      strings.TrimSpace(name),
+		CreatedAt: time.Now().UTC(),
+	}
+	res, err := s.db.Exec(`INSERT INTO users (id, email, name, password_hash, created_at)
+		VALUES (?, ?, ?, ?, ?) ON CONFLICT (email) DO NOTHING`,
+		user.ID, user.Email, user.Name, string(hash), user.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, ErrEmailTaken
+	}
+	return user, nil
 }
 
-// ExchangeGoogleCode exchanges an authorization code for a token.
-func (s *Service) ExchangeGoogleCode(ctx *gin.Context, code string) (*oauth2.Token, error) {
-	if s.googleOAuth == nil {
-		return nil, fmt.Errorf("google oauth not configured")
+// Login checks an address and password.
+func (s *Service) Login(email, password string) (*models.User, error) {
+	var id, hash string
+	err := s.db.QueryRow(`SELECT id, password_hash FROM users WHERE email = ?`, strings.TrimSpace(email)).Scan(&id, &hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		_ = bcrypt.CompareHashAndPassword(s.dummy, []byte(password))
+		return nil, ErrBadCredentials
 	}
-	return s.googleOAuth.Exchange(ctx.Request.Context(), code)
+	if err != nil {
+		return nil, err
+	}
+	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
+		return nil, ErrBadCredentials
+	}
+	return s.User(id)
 }
 
-// JWTMiddleware creates Gin middleware for JWT authentication.
-func JWTMiddleware(secret string) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		authHeader := c.GetHeader("Authorization")
-		if authHeader == "" {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "authorization header required"})
-			c.Abort()
-			return
-		}
-
-		parts := strings.SplitN(authHeader, " ", 2)
-		if len(parts) != 2 || parts[0] != "Bearer" {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid authorization format"})
-			c.Abort()
-			return
-		}
-
-		token, err := jwt.ParseWithClaims(parts[1], &Claims{}, func(token *jwt.Token) (interface{}, error) {
-			if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-				return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-			}
-			return []byte(secret), nil
-		})
-
-		if err != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
-			c.Abort()
-			return
-		}
-
-		if claims, ok := token.Claims.(*Claims); ok && token.Valid {
-			c.Set("userID", claims.UserID)
-			c.Set("email", claims.Email)
-			c.Set("name", claims.Name)
-			c.Next()
-		} else {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token claims"})
-			c.Abort()
-		}
+// User returns the account with the given ID.
+func (s *Service) User(id string) (*models.User, error) {
+	u := &models.User{}
+	err := s.db.QueryRow(`SELECT id, email, name, created_at FROM users WHERE id = ?`, id).
+		Scan(&u.ID, &u.Email, &u.Name, &u.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrInvalidToken
 	}
+	return u, err
+}
+
+// IssueTokens signs an access and a refresh token for a user.
+func (s *Service) IssueTokens(userID string) (*Tokens, error) {
+	access, err := s.sign(userID, kindAccess, accessLifetime)
+	if err != nil {
+		return nil, err
+	}
+	refresh, err := s.sign(userID, kindRefresh, refreshLifetime)
+	if err != nil {
+		return nil, err
+	}
+	return &Tokens{Access: access, Refresh: refresh}, nil
+}
+
+func (s *Service) sign(userID, kind string, lifetime time.Duration) (string, error) {
+	now := time.Now()
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, &Claims{
+		Kind: kind,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   userID,
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(lifetime)),
+		},
+	}).SignedString(s.secret)
+}
+
+// ValidateAccess checks an access token and returns the user ID and the expiry.
+func (s *Service) ValidateAccess(token string) (userID string, expires time.Time, err error) {
+	return s.validate(token, kindAccess)
+}
+
+// ValidateRefresh checks a refresh token and returns the user ID.
+func (s *Service) ValidateRefresh(token string) (string, error) {
+	userID, _, err := s.validate(token, kindRefresh)
+	return userID, err
+}
+
+func (s *Service) validate(token, kind string) (string, time.Time, error) {
+	claims := &Claims{}
+	_, err := jwt.ParseWithClaims(token, claims, func(*jwt.Token) (any, error) { return s.secret, nil },
+		jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
+	if err != nil || claims.Kind != kind || claims.Subject == "" {
+		return "", time.Time{}, ErrInvalidToken
+	}
+	return claims.Subject, claims.ExpiresAt.Time, nil
+}
+
+const userKey = "userID"
+
+// Middleware lets only requests with a valid access token pass.
+func (s *Service) Middleware(c *gin.Context) {
+	scheme, token, _ := strings.Cut(c.GetHeader("Authorization"), " ")
+	userID, _, err := s.ValidateAccess(token)
+	if err != nil || !strings.EqualFold(scheme, "Bearer") {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": ErrInvalidToken.Error()})
+		return
+	}
+	c.Set(userKey, userID)
+}
+
+// UserID returns the user that Middleware found.
+func UserID(c *gin.Context) string {
+	return c.GetString(userKey)
 }

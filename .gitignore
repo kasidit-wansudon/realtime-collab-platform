@@ -35,3 +35,9 @@ Thumbs.db
 
 # Temp
 tmp/
+
+# Keep the lock file even where a global ignore file hides it
+!package-lock.json
+
+# Database
+data/

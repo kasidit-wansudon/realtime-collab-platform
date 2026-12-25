@@ -1,7 +1,5 @@
 # Build stage
-FROM golang:1.22-alpine AS builder
-
-RUN apk add --no-cache git ca-certificates
+FROM golang:1.26-alpine AS builder
 
 WORKDIR /app
 
@@ -11,20 +9,20 @@ RUN go mod download
 
 # Build
 COPY backend/ ./
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /server ./cmd/server
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /server ./cmd/server
 
 # Runtime stage
-FROM alpine:3.19
+FROM alpine:3.22
 
-RUN apk add --no-cache ca-certificates tzdata
+RUN adduser -D -u 10001 app && mkdir /data && chown app /data
+COPY --from=builder /server /usr/local/bin/server
 
-WORKDIR /app
-
-COPY --from=builder /server .
-
+USER app
+ENV ENV=production DB_PATH=/data/collab.db
+VOLUME /data
 EXPOSE 8080
 
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:8080/health || exit 1
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+  CMD wget --no-verbose --tries=1 --spider http://127.0.0.1:8080/health || exit 1
 
-ENTRYPOINT ["./server"]
+ENTRYPOINT ["server"]

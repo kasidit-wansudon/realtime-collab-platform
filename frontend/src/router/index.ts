@@ -4,28 +4,27 @@ import { useAuthStore } from '@/stores/auth'
 const router = createRouter({
   history: createWebHistory(),
   routes: [
+    { path: '/', name: 'home', component: () => import('@/views/HomeView.vue') },
+    { path: '/login', name: 'login', component: () => import('@/views/LoginView.vue') },
     {
-      path: '/',
-      name: 'home',
-      component: () => import('@/views/HomeView.vue'),
-    },
-    {
-      path: '/login',
-      name: 'login',
-      component: () => import('@/views/LoginView.vue'),
-    },
-    {
-      path: '/editor/:roomId',
-      name: 'editor',
-      component: () => import('@/views/EditorView.vue'),
+      path: '/join/:token',
+      name: 'join',
+      component: () => import('@/views/JoinView.vue'),
       meta: { requiresAuth: true },
     },
+    {
+      path: '/rooms/:roomId/:documentId?',
+      name: 'room',
+      component: () => import('@/views/RoomView.vue'),
+      props: true,
+      meta: { requiresAuth: true },
+    },
+    { path: '/:path(.*)*', redirect: '/' },
   ],
 })
 
 router.beforeEach((to) => {
-  const authStore = useAuthStore()
-  if (to.meta.requiresAuth && !authStore.isAuthenticated) {
+  if (to.meta.requiresAuth && !useAuthStore().isAuthenticated) {
     return { name: 'login', query: { redirect: to.fullPath } }
   }
 })

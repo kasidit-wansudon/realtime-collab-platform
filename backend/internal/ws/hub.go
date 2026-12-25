@@ -1,326 +1,375 @@
+// Package ws synchronises documents between browsers over WebSockets.
+//
+// A browser opens /ws and sends one text message {"token": "...", "document": "..."}.
+// After that all messages are binary, the first byte is the kind:
+//
+//	browser to server                       server to browser
+//	0 update                                0 number, update (from another browser)
+//	1 awareness (cursors, names)            1 awareness of another browser
+//	2 number, state that replaces           2 number of the last update, then all stored
+//	  all updates up to that number           updates, each with its length before it
+//	                                        3 number: your update is stored
+//	                                        4 somebody joined: send your awareness again
+//
+// Numbers are 8 bytes, lengths 4 bytes, big endian.
 package ws
 
 import (
-	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
 
-	"github.com/go-redis/redis/v8"
 	"github.com/gorilla/websocket"
 	"github.com/rs/zerolog/log"
 
+	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/auth"
+	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/crdt"
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/models"
+	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/room"
 )
 
 const (
 	writeWait      = 10 * time.Second
+	helloWait      = 10 * time.Second
 	pongWait       = 60 * time.Second
-	pingPeriod     = (pongWait * 9) / 10
-	maxMessageSize = 1 << 20 // 1 MB
+	pingPeriod     = 30 * time.Second
+	maxMessageSize = 16 << 20
+	sendBuffer     = 256
+)
+
+// Kinds of binary messages.
+const (
+	msgUpdate    = 0
+	msgAwareness = 1
+	msgSnapshot  = 2 // from the browser
+	msgSync      = 2 // to the browser
+	msgStored    = 3
+	msgJoined    = 4
+)
+
+// Close codes that tell the browser not to try again with the same data.
+const (
+	CloseUnauthorized = 4401
+	CloseForbidden    = 4403
+	CloseNotFound     = 4404
 )
 
 var upgrader = websocket.Upgrader{
-	ReadBufferSize:  1024,
-	WriteBufferSize: 1024,
-	CheckOrigin: func(r *http.Request) bool {
-		return true // Configure in production
-	},
+	ReadBufferSize:  4096,
+	WriteBufferSize: 4096,
+	// A page of another site can open this socket but cannot do anything with it:
+	// access comes from the token in the first message, not from a cookie.
+	CheckOrigin: func(*http.Request) bool { return true },
 }
 
-// Client represents a single WebSocket connection.
-type Client struct {
-	hub    *Hub
-	conn   *websocket.Conn
-	send   chan []byte
-	roomID string
-	userID string
-	name   string
+// client is one open document in one browser.
+type client struct {
+	conn    *websocket.Conn
+	send    chan []byte
+	done    chan struct{}
+	once    sync.Once
+	code    int
+	reason  string
+	userID  string
+	docID   string
+	roomID  string
+	canEdit bool
+	expires time.Time
 }
 
-// Hub manages all WebSocket connections and room subscriptions.
+// close ends the connection; the first reason given is the one sent.
+func (c *client) close(code int, reason string) {
+	c.once.Do(func() {
+		c.code, c.reason = code, reason
+		close(c.done)
+	})
+}
+
+// enqueue never blocks. A browser that cannot keep up is disconnected; it gets the
+// complete document when it connects again.
+func (c *client) enqueue(msg []byte) {
+	select {
+	case c.send <- msg:
+	default:
+		c.close(websocket.CloseTryAgainLater, "too slow")
+	}
+}
+
+// Hub knows all connected browsers.
 type Hub struct {
-	rooms      map[string]map[*Client]bool
-	register   chan *Client
-	unregister chan *Client
-	broadcast  chan *RoomMessage
-	rdb        *redis.Client
-	mu         sync.RWMutex
-	done       chan struct{}
-}
+	auth  *auth.Service
+	rooms *room.Service
+	log   *crdt.Log
 
-// RoomMessage is a message targeted to a specific room.
-type RoomMessage struct {
-	RoomID  string
-	Data    []byte
-	Sender  *Client
+	// mu also orders storing and sending, so that every browser gets each update
+	// exactly once: in the first sync or as a message after it.
+	mu     sync.Mutex
+	docs   map[string]map[*client]struct{}
+	closed bool
 }
 
 // NewHub creates a new Hub instance.
-func NewHub(rdb *redis.Client) *Hub {
-	return &Hub{
-		rooms:      make(map[string]map[*Client]bool),
-		register:   make(chan *Client),
-		unregister: make(chan *Client),
-		broadcast:  make(chan *RoomMessage, 256),
-		rdb:        rdb,
-		done:       make(chan struct{}),
+func NewHub(authSvc *auth.Service, rooms *room.Service, updates *crdt.Log) *Hub {
+	return &Hub{auth: authSvc, rooms: rooms, log: updates, docs: make(map[string]map[*client]struct{})}
+}
+
+// Online returns the number of browsers that have a document open.
+func (h *Hub) Online(docID string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.docs[docID])
+}
+
+// Disconnect closes connections whose rights ended. Empty arguments match everything.
+func (h *Hub) Disconnect(roomID, docID, userID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, clients := range h.docs {
+		for c := range clients {
+			if (roomID == "" || c.roomID == roomID) && (docID == "" || c.docID == docID) && (userID == "" || c.userID == userID) {
+				c.close(CloseNotFound, "access ended")
+			}
+		}
 	}
 }
 
-// Run starts the hub's main event loop.
-func (h *Hub) Run() {
-	// Subscribe to Redis pub/sub for cross-instance messaging
-	if h.rdb != nil {
-		go h.subscribeRedis()
+// Recheck makes all browsers in a room connect again, which checks their rights.
+func (h *Hub) Recheck(roomID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, clients := range h.docs {
+		for c := range clients {
+			if c.roomID == roomID {
+				c.close(websocket.CloseServiceRestart, "rights changed")
+			}
+		}
+	}
+}
+
+// Shutdown closes all connections.
+func (h *Hub) Shutdown() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.closed = true
+	for _, clients := range h.docs {
+		for c := range clients {
+			c.close(websocket.CloseGoingAway, "server is restarting")
+		}
+	}
+}
+
+// ServeHTTP upgrades a request to a WebSocket and serves it until it closes.
+func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return // the upgrader has answered
+	}
+	conn.SetReadLimit(maxMessageSize)
+
+	c := h.hello(conn)
+	go c.writeLoop()
+	if h.join(c) {
+		h.readLoop(c)
+		h.leave(c)
+	}
+	c.close(websocket.CloseNormalClosure, "")
+}
+
+// hello reads the first message and checks the token. A client without a valid token
+// is returned already closed.
+func (h *Hub) hello(conn *websocket.Conn) *client {
+	c := &client{conn: conn, send: make(chan []byte, sendBuffer), done: make(chan struct{}), expires: time.Now().Add(helloWait)}
+
+	var hello struct {
+		Token    string `json:"token"`
+		Document string `json:"document"`
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(helloWait))
+	_, data, err := conn.ReadMessage()
+	if err != nil || json.Unmarshal(data, &hello) != nil {
+		c.close(CloseUnauthorized, "expected a token")
+		return c
+	}
+	userID, expires, err := h.auth.ValidateAccess(hello.Token)
+	if err != nil {
+		c.close(CloseUnauthorized, "token expired")
+		return c
+	}
+	c.userID, c.docID, c.expires = userID, hello.Document, expires
+	return c
+}
+
+// join checks the rights of the user, sends the stored document and registers the
+// client for everything after it.
+func (h *Hub) join(c *client) bool {
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		c.close(websocket.CloseGoingAway, "server is restarting")
+		return false
 	}
 
+	// Checked under the lock: rights that end after this are seen by Disconnect.
+	doc, role, err := h.rooms.Document(c.userID, c.docID)
+	if errors.Is(err, room.ErrNotFound) {
+		c.close(CloseNotFound, "no such document")
+		return false
+	}
+	if err != nil {
+		log.Error().Err(err).Str("document", c.docID).Msg("cannot check rights")
+		c.close(websocket.CloseInternalServerErr, "cannot load the document")
+		return false
+	}
+	c.roomID, c.canEdit = doc.RoomID, models.CanEdit(role)
+
+	updates, last, err := h.log.Load(c.docID)
+	if err != nil {
+		log.Error().Err(err).Str("document", c.docID).Msg("cannot load document")
+		c.close(websocket.CloseInternalServerErr, "cannot load the document")
+		return false
+	}
+	msg := numbered(msgSync, last, nil)
+	for _, u := range updates {
+		msg = binary.BigEndian.AppendUint32(msg, uint32(len(u)))
+		msg = append(msg, u...)
+	}
+	c.enqueue(msg)
+
+	if h.docs[c.docID] == nil {
+		h.docs[c.docID] = make(map[*client]struct{})
+	}
+	h.docs[c.docID][c] = struct{}{}
+	h.relay(c, []byte{msgJoined})
+	return true
+}
+
+func (h *Hub) leave(c *client) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.docs[c.docID], c)
+	if len(h.docs[c.docID]) == 0 {
+		delete(h.docs, c.docID)
+	}
+}
+
+// relay sends a message to all other browsers with the same document. h.mu is held.
+func (h *Hub) relay(from *client, msg []byte) {
+	for other := range h.docs[from.docID] {
+		if other != from {
+			other.enqueue(msg)
+		}
+	}
+}
+
+func (h *Hub) readLoop(c *client) {
+	extend := func(string) error { return c.conn.SetReadDeadline(time.Now().Add(pongWait)) }
+	_ = extend("")
+	c.conn.SetPongHandler(extend)
+
 	for {
-		select {
-		case client := <-h.register:
-			h.mu.Lock()
-			if _, ok := h.rooms[client.roomID]; !ok {
-				h.rooms[client.roomID] = make(map[*Client]bool)
-			}
-			h.rooms[client.roomID][client] = true
-			h.mu.Unlock()
-
-			log.Info().
-				Str("room", client.roomID).
-				Str("user", client.userID).
-				Msg("Client joined room")
-
-			// Broadcast presence update
-			h.broadcastPresence(client.roomID)
-
-		case client := <-h.unregister:
-			h.mu.Lock()
-			if clients, ok := h.rooms[client.roomID]; ok {
-				if _, exists := clients[client]; exists {
-					delete(clients, client)
-					close(client.send)
-					if len(clients) == 0 {
-						delete(h.rooms, client.roomID)
-					}
-				}
-			}
-			h.mu.Unlock()
-
-			log.Info().
-				Str("room", client.roomID).
-				Str("user", client.userID).
-				Msg("Client left room")
-
-			h.broadcastPresence(client.roomID)
-
-		case msg := <-h.broadcast:
-			h.mu.RLock()
-			if clients, ok := h.rooms[msg.RoomID]; ok {
-				for client := range clients {
-					if client != msg.Sender {
-						select {
-						case client.send <- msg.Data:
-						default:
-							close(client.send)
-							delete(clients, client)
-						}
-					}
-				}
-			}
-			h.mu.RUnlock()
-
-			// Publish to Redis for cross-instance broadcast
-			if h.rdb != nil {
-				h.rdb.Publish(context.Background(), "room:"+msg.RoomID, msg.Data)
-			}
-
-		case <-h.done:
+		kind, data, err := c.conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		if kind != websocket.BinaryMessage || len(data) < 2 {
+			c.close(websocket.CloseUnsupportedData, "unexpected message")
+			return
+		}
+		if !h.handle(c, data) {
 			return
 		}
 	}
 }
 
-// Shutdown gracefully stops the hub.
-func (h *Hub) Shutdown() {
-	close(h.done)
+// handle processes one message and reports whether the connection may go on.
+func (h *Hub) handle(c *client, data []byte) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for roomID, clients := range h.rooms {
-		for client := range clients {
-			close(client.send)
-		}
-		delete(h.rooms, roomID)
-	}
-}
 
-// HandleWebSocket upgrades an HTTP connection to WebSocket.
-func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
-	conn, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		log.Error().Err(err).Msg("WebSocket upgrade failed")
-		return
+	// The rights may have ended while the message was on its way.
+	select {
+	case <-c.done:
+		return false
+	default:
 	}
 
-	roomID := r.URL.Query().Get("room")
-	userID := r.URL.Query().Get("user")
-	name := r.URL.Query().Get("name")
-
-	if roomID == "" || userID == "" {
-		conn.WriteMessage(websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseNormalClosure, "room and user required"))
-		conn.Close()
-		return
+	if data[0] == msgAwareness {
+		h.relay(c, data)
+		return true
+	}
+	if !c.canEdit {
+		c.close(CloseForbidden, "read only")
+		return false
 	}
 
-	client := &Client{
-		hub:    h,
-		conn:   conn,
-		send:   make(chan []byte, 256),
-		roomID: roomID,
-		userID: userID,
-		name:   name,
-	}
-
-	h.register <- client
-
-	go client.writePump()
-	go client.readPump()
-}
-
-// GetRoomClients returns the number of clients in a room.
-func (h *Hub) GetRoomClients(roomID string) int {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return len(h.rooms[roomID])
-}
-
-// GetPresence returns presence info for all users in a room.
-func (h *Hub) GetPresence(roomID string) []models.PresenceInfo {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-
-	var presence []models.PresenceInfo
-	if clients, ok := h.rooms[roomID]; ok {
-		for client := range clients {
-			presence = append(presence, models.PresenceInfo{
-				Name:     client.name,
-				LastSeen: time.Now(),
-			})
-		}
-	}
-	return presence
-}
-
-func (h *Hub) broadcastPresence(roomID string) {
-	presence := h.GetPresence(roomID)
-	msg := models.WSMessage{
-		Type:    "presence",
-		RoomID:  roomID,
-		Payload: presence,
-	}
-	data, _ := json.Marshal(msg)
-	h.mu.RLock()
-	if clients, ok := h.rooms[roomID]; ok {
-		for client := range clients {
-			select {
-			case client.send <- data:
-			default:
-			}
-		}
-	}
-	h.mu.RUnlock()
-}
-
-func (h *Hub) subscribeRedis() {
-	ctx := context.Background()
-	pubsub := h.rdb.PSubscribe(ctx, "room:*")
-	defer pubsub.Close()
-
-	ch := pubsub.Channel()
-	for msg := range ch {
-		roomID := msg.Channel[5:] // strip "room:" prefix
-		h.mu.RLock()
-		if clients, ok := h.rooms[roomID]; ok {
-			for client := range clients {
-				select {
-				case client.send <- []byte(msg.Payload):
-				default:
-				}
-			}
-		}
-		h.mu.RUnlock()
-	}
-}
-
-func (c *Client) readPump() {
-	defer func() {
-		c.hub.unregister <- c
-		c.conn.Close()
-	}()
-
-	c.conn.SetReadLimit(maxMessageSize)
-	c.conn.SetReadDeadline(time.Now().Add(pongWait))
-	c.conn.SetPongHandler(func(string) error {
-		c.conn.SetReadDeadline(time.Now().Add(pongWait))
-		return nil
-	})
-
-	for {
-		_, message, err := c.conn.ReadMessage()
+	switch data[0] {
+	case msgUpdate:
+		seq, err := h.log.Append(c.docID, data[1:])
 		if err != nil {
-			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-				log.Error().Err(err).Str("user", c.userID).Msg("WebSocket read error")
-			}
-			break
+			log.Error().Err(err).Str("document", c.docID).Msg("cannot store update")
+			c.close(websocket.CloseInternalServerErr, "cannot store the change")
+			return false
 		}
-
-		c.hub.broadcast <- &RoomMessage{
-			RoomID: c.roomID,
-			Data:   message,
-			Sender: c,
+		c.enqueue(numbered(msgStored, seq, nil))
+		h.relay(c, numbered(msgUpdate, seq, data[1:]))
+	case msgSnapshot:
+		if len(data) <= 9 {
+			c.close(websocket.CloseUnsupportedData, "unexpected message")
+			return false
 		}
+		upTo := int64(binary.BigEndian.Uint64(data[1:9]))
+		if err := h.log.Compact(c.docID, upTo, data[9:]); err != nil {
+			log.Error().Err(err).Str("document", c.docID).Msg("cannot compact document")
+		}
+	default:
+		c.close(websocket.CloseUnsupportedData, "unexpected message")
+		return false
 	}
+	return true
 }
 
-func (c *Client) writePump() {
-	ticker := time.NewTicker(pingPeriod)
+func numbered(kind byte, seq int64, data []byte) []byte {
+	msg := make([]byte, 0, 9+len(data))
+	msg = append(msg, kind)
+	msg = binary.BigEndian.AppendUint64(msg, uint64(seq))
+	return append(msg, data...)
+}
+
+// writeLoop is the only place that writes to the connection.
+func (c *client) writeLoop() {
+	ping := time.NewTicker(pingPeriod)
+	expired := time.NewTimer(time.Until(c.expires))
 	defer func() {
-		ticker.Stop()
-		c.conn.Close()
+		ping.Stop()
+		expired.Stop()
+		_ = c.conn.Close()
 	}()
 
 	for {
+		var err error
 		select {
-		case message, ok := <-c.send:
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if !ok {
-				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
-				return
-			}
-
-			w, err := c.conn.NextWriter(websocket.TextMessage)
-			if err != nil {
-				return
-			}
-			w.Write(message)
-
-			// Batch pending messages
-			n := len(c.send)
-			for i := 0; i < n; i++ {
-				w.Write([]byte{'\n'})
-				w.Write(<-c.send)
-			}
-
-			if err := w.Close(); err != nil {
-				return
-			}
-
-		case <-ticker.C:
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
-				return
-			}
+		case msg := <-c.send:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			err = c.conn.WriteMessage(websocket.BinaryMessage, msg)
+		case <-ping.C:
+			err = c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait))
+		case <-expired.C:
+			c.close(CloseUnauthorized, "token expired")
+		case <-c.done:
+			_ = c.conn.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(c.code, c.reason), time.Now().Add(writeWait))
+			return
+		}
+		if err != nil {
+			return
 		}
 	}
 }

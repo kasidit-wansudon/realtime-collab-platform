@@ -11,7 +11,7 @@
 
 @layer components {
   .btn-primary {
-    @apply bg-primary-600 text-white px-4 py-2 rounded-lg hover:bg-primary-700 transition-colors font-medium;
+    @apply disabled:opacity-60 bg-primary-600 text-white px-4 py-2 rounded-lg hover:bg-primary-700 transition-colors font-medium;
   }
 
   .btn-secondary {
@@ -25,4 +25,15 @@
   .card {
     @apply bg-white rounded-xl shadow-sm border border-gray-200 p-6;
   }
+}
+
+/* The editor fills its box and scrolls inside it. 16px keeps phones from zooming in. */
+.cm-editor {
+  @apply h-full text-base md:text-sm;
+}
+.cm-editor.cm-focused {
+  outline: none;
+}
+.cm-editor .cm-scroller {
+  @apply font-mono leading-relaxed;
 }

@@ -1,107 +1,74 @@
+// Package models holds the types that the API sends to the browser.
 package models
 
-import (
-	"time"
+import "time"
 
-	"github.com/google/uuid"
+// Roles of a room member, from most to least rights.
+const (
+	RoleOwner  = "owner"
+	RoleEditor = "editor"
+	RoleViewer = "viewer"
 )
+
+// CanEdit reports whether a role may change documents.
+func CanEdit(role string) bool {
+	return role == RoleOwner || role == RoleEditor
+}
 
 // User represents a platform user.
 type User struct {
-	ID        uuid.UUID `json:"id" db:"id"`
-	Email     string    `json:"email" db:"email"`
-	Name      string    `json:"name" db:"name"`
-	AvatarURL string    `json:"avatar_url" db:"avatar_url"`
-	Provider  string    `json:"provider" db:"provider"`
-	CreatedAt time.Time `json:"created_at" db:"created_at"`
-	UpdatedAt time.Time `json:"updated_at" db:"updated_at"`
+	ID        string    `json:"id"`
+	Email     string    `json:"email"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
-// Room represents a collaborative workspace.
+// Room represents a collaborative workspace. Role and IsMember are those of the user
+// who asks; visitors of a public room are viewers without being members.
 type Room struct {
-	ID          uuid.UUID `json:"id" db:"id"`
-	Name        string    `json:"name" db:"name"`
-	Description string    `json:"description" db:"description"`
-	OwnerID     uuid.UUID `json:"owner_id" db:"owner_id"`
-	IsPublic    bool      `json:"is_public" db:"is_public"`
-	CreatedAt   time.Time `json:"created_at" db:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at" db:"updated_at"`
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	OwnerID     string    `json:"owner_id"`
+	IsPublic    bool      `json:"is_public"`
+	Role        string    `json:"role"`
+	IsMember    bool      `json:"is_member"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // RoomMember represents a user's membership in a room.
 type RoomMember struct {
-	ID       uuid.UUID `json:"id" db:"id"`
-	RoomID   uuid.UUID `json:"room_id" db:"room_id"`
-	UserID   uuid.UUID `json:"user_id" db:"user_id"`
-	Role     string    `json:"role" db:"role"` // "owner", "editor", "viewer"
-	JoinedAt time.Time `json:"joined_at" db:"joined_at"`
+	UserID   string    `json:"user_id"`
+	Name     string    `json:"name"`
+	Email    string    `json:"email"`
+	Role     string    `json:"role"`
+	JoinedAt time.Time `json:"joined_at"`
 }
 
-// Invitation represents a room invitation.
-type Invitation struct {
-	ID        uuid.UUID `json:"id" db:"id"`
-	RoomID    uuid.UUID `json:"room_id" db:"room_id"`
-	Email     string    `json:"email" db:"email"`
-	InviterID uuid.UUID `json:"inviter_id" db:"inviter_id"`
-	Role      string    `json:"role" db:"role"`
-	Token     string    `json:"token" db:"token"`
-	ExpiresAt time.Time `json:"expires_at" db:"expires_at"`
-	CreatedAt time.Time `json:"created_at" db:"created_at"`
+// Invite lets everyone who has the token join a room until it expires.
+type Invite struct {
+	Token     string    `json:"token"`
+	RoomID    string    `json:"room_id"`
+	Role      string    `json:"role"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// Document represents a collaborative document within a room.
+// Document represents a collaborative document within a room. Its text is not part
+// of it; the browser gets that through the WebSocket.
 type Document struct {
-	ID        uuid.UUID `json:"id" db:"id"`
-	RoomID    uuid.UUID `json:"room_id" db:"room_id"`
-	Title     string    `json:"title" db:"title"`
-	Content   []byte    `json:"content" db:"content"` // Yjs encoded state
-	Version   int64     `json:"version" db:"version"`
-	CreatedAt time.Time `json:"created_at" db:"created_at"`
-	UpdatedAt time.Time `json:"updated_at" db:"updated_at"`
+	ID        string    `json:"id"`
+	RoomID    string    `json:"room_id"`
+	Title     string    `json:"title"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
-// DocumentVersion stores a snapshot for version history.
+// DocumentVersion is a saved copy of the text of a document.
 type DocumentVersion struct {
-	ID         uuid.UUID `json:"id" db:"id"`
-	DocumentID uuid.UUID `json:"document_id" db:"document_id"`
-	Content    []byte    `json:"content" db:"content"`
-	Version    int64     `json:"version" db:"version"`
-	CreatedBy  uuid.UUID `json:"created_by" db:"created_by"`
-	CreatedAt  time.Time `json:"created_at" db:"created_at"`
-}
-
-// FileAttachment represents an uploaded file.
-type FileAttachment struct {
-	ID        uuid.UUID `json:"id" db:"id"`
-	RoomID    uuid.UUID `json:"room_id" db:"room_id"`
-	Name      string    `json:"name" db:"name"`
-	Size      int64     `json:"size" db:"size"`
-	MimeType  string    `json:"mime_type" db:"mime_type"`
-	StorePath string    `json:"store_path" db:"store_path"`
-	UploadBy  uuid.UUID `json:"upload_by" db:"upload_by"`
-	CreatedAt time.Time `json:"created_at" db:"created_at"`
-}
-
-// PresenceInfo tracks user presence in a room.
-type PresenceInfo struct {
-	UserID   uuid.UUID      `json:"user_id"`
-	RoomID   uuid.UUID      `json:"room_id"`
-	Name     string         `json:"name"`
-	Avatar   string         `json:"avatar"`
-	Cursor   *CursorPos     `json:"cursor,omitempty"`
-	Color    string         `json:"color"`
-	LastSeen time.Time      `json:"last_seen"`
-}
-
-// CursorPos represents a cursor position in the editor.
-type CursorPos struct {
-	Line   int `json:"line"`
-	Column int `json:"column"`
-}
-
-// WSMessage is the generic WebSocket message envelope.
-type WSMessage struct {
-	Type    string      `json:"type"`
-	RoomID  string      `json:"room_id,omitempty"`
-	Payload interface{} `json:"payload,omitempty"`
+	ID         string    `json:"id"`
+	DocumentID string    `json:"document_id"`
+	Version    int64     `json:"version"`
+	Content    string    `json:"content"`
+	AuthorName string    `json:"author_name"`
+	CreatedAt  time.Time `json:"created_at"`
 }

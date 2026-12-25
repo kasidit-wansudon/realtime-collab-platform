@@ -1,4 +1,4 @@
-.PHONY: all build run test clean docker-up docker-down lint fmt help
+.PHONY: help all build build-backend build-frontend run run-backend run-frontend test test-backend test-backend-coverage test-frontend install-frontend lint lint-backend fmt fmt-backend docker-up docker-down docker-logs clean
 
 # Variables
 BACKEND_DIR := backend
@@ -41,36 +41,33 @@ build-frontend: ## Build Vue frontend
 run-frontend: ## Run frontend dev server
 	cd $(FRONTEND_DIR) && npm run dev
 
-lint-frontend: ## Lint frontend code
-	cd $(FRONTEND_DIR) && npm run lint
+test-frontend: ## Run frontend tests
+	cd $(FRONTEND_DIR) && npm test
 
 # --- Combined ---
 
 build: build-backend build-frontend ## Build both backend and frontend
 
-test: test-backend ## Run all tests
+test: test-backend test-frontend ## Run all tests
 
 lint: lint-backend ## Run all linters
 
 fmt: fmt-backend ## Format all code
 
-run: ## Run both services (requires tmux or two terminals)
+run: ## Show how to run both services
 	@echo "Run 'make run-backend' and 'make run-frontend' in separate terminals"
 	@echo "Or use 'make docker-up' for the full stack"
 
 # --- Docker ---
 
 docker-up: ## Start all services with Docker Compose
-	docker-compose -f deployments/docker-compose.yml up --build -d
+	docker compose -f deployments/docker-compose.yml up --build -d
 
 docker-down: ## Stop all Docker services
-	docker-compose -f deployments/docker-compose.yml down
+	docker compose -f deployments/docker-compose.yml down
 
 docker-logs: ## Tail Docker logs
-	docker-compose -f deployments/docker-compose.yml logs -f
-
-docker-clean: ## Remove all Docker volumes
-	docker-compose -f deployments/docker-compose.yml down -v
+	docker compose -f deployments/docker-compose.yml logs -f
 
 # --- Utilities ---
 
