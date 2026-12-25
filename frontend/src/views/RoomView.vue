@@ -25,6 +25,8 @@ const share = ref(false)
 // What this page ends itself is no news for its user.
 const leaving = ref(false)
 const deletedHere = new Set<string>()
+/** Counts changes to the list made here. A list that was asked for before one is out of date. */
+let changes = 0
 
 /** Counts how often the open document was opened again after the server closed it. */
 const reopened = ref(0)
@@ -45,8 +47,9 @@ async function run(action: () => Promise<unknown>) {
   }
 }
 
-async function load() {
+async function load(): Promise<void> {
   const id = props.roomId
+  const before = changes
   let answers
   try {
     answers = await Promise.all([api.get<Room>(`/rooms/${id}`), api.get<Document[]>(`/rooms/${id}/documents`)])
@@ -58,9 +61,12 @@ async function load() {
     return
   }
   if (id !== props.roomId) return // another room was opened meanwhile
+  if (before !== changes) return load()
   const [r, d] = answers
+  const doc = current.value
   room.value = r.data
   documents.value = d.data
+  if (doc && !current.value && !deletedHere.has(doc.id)) notice.value = `"${doc.title}" was deleted.`
   document.title = `${r.data.name} - Realtime Collab`
 }
 
@@ -85,11 +91,22 @@ watch([() => props.documentId, documents], () => {
   if (documents.value.length && !current.value) void open(documents.value[0].id)
 })
 
-// The server reports changes only to pages with an open document. Without one, ask.
+// The server tells an open document when it ends, but nobody tells the page about new and
+// renamed documents. So ask, less often while there is something to work on.
+function refresh() {
+  if (!room.value || gone.value || document.hidden) return
+  if (current.value) load().catch(() => {}) // the document shows itself when the server is away
+  else void run(load)
+}
+let ticks = 0
 const timer = setInterval(() => {
-  if (room.value && !gone.value && !current.value && !document.hidden) void run(load)
+  if (!current.value || ++ticks % 3 === 0) refresh()
 }, 5000)
-onUnmounted(() => clearInterval(timer))
+window.addEventListener('focus', refresh)
+onUnmounted(() => {
+  clearInterval(timer)
+  window.removeEventListener('focus', refresh)
+})
 
 async function mayLeave() {
   if (!unsaved.value || leaving.value || !current.value) return true
@@ -104,7 +121,7 @@ async function mayLeave() {
     }
   })
   if (!unsaved.value || !current.value) return true
-  return confirm('Your last changes are not saved, because the server cannot be reached. Leave and lose them?')
+  return confirm('Your last changes are not saved. Leave and lose them?')
 }
 onBeforeRouteUpdate(mayLeave)
 onBeforeRouteLeave(mayLeave)
@@ -114,25 +131,35 @@ async function select(list: HTMLSelectElement) {
   if (await open(list.value)) list.value = props.documentId ?? '' // stayed here
 }
 
+/** Sends a change of the list. */
+async function change<T>(request: () => Promise<T>) {
+  changes++
+  try {
+    return await request()
+  } finally {
+    changes++
+  }
+}
+
 async function addDocument() {
   const title = prompt('Title of the new document')?.trim()
   if (!title) return
-  const { data } = await api.post<Document>(`/rooms/${props.roomId}/documents`, { title })
-  documents.value = [...documents.value, data]
+  const { data } = await change(() => api.post<Document>(`/rooms/${props.roomId}/documents`, { title }))
+  documents.value = [...documents.value.filter((d) => d.id !== data.id), data]
   await open(data.id)
 }
 
 async function renameDocument(doc: Document) {
   const title = prompt('New title', doc.title)?.trim()
   if (!title || title === doc.title) return
-  const { data } = await api.put<Document>(`/documents/${doc.id}`, { title })
+  const { data } = await change(() => api.put<Document>(`/documents/${doc.id}`, { title }))
   documents.value = documents.value.map((d) => (d.id === data.id ? data : d))
 }
 
 async function deleteDocument(doc: Document) {
   if (!confirm(`Delete "${doc.title}" with its versions? This cannot be undone.`)) return
   deletedHere.add(doc.id)
-  await api.delete(`/documents/${doc.id}`)
+  await change(() => api.delete(`/documents/${doc.id}`))
   documents.value = documents.value.filter((d) => d.id !== doc.id)
   if (!documents.value.length) await open(undefined)
 }
@@ -146,7 +173,7 @@ async function denied() {
   if (gone.value || !room.value?.is_member) share.value = false
   if (gone.value || error.value || !doc) return
   if (!documents.value.some((d) => d.id === doc.id)) {
-    if (!deletedHere.has(doc.id)) notice.value = `"${doc.title}" was deleted.`
+    // The notice is there already.
   } else if (canEdit.value !== could) {
     // A former editor of a public room. The new role has opened the document again.
   } else if (Date.now() - reopenedAt > 10_000) {

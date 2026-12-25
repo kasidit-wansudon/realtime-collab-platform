@@ -41,6 +41,12 @@ async function adapter(config: InternalAxiosRequestConfig): Promise<AxiosRespons
     const response = { ...answer({ error: 'not found' }), status: 404 }
     throw new AxiosError('refused', undefined, config, null, response)
   }
+  if (config.method === 'post') {
+    const fresh = document_('n', 'New')
+    documents = [...documents, fresh]
+    await settle()
+    return answer(fresh)
+  }
   if (config.method === 'delete') {
     documents = documents.filter((d) => config.url !== `/documents/${d.id}`)
     // The server closes the socket before it answers.
@@ -48,8 +54,13 @@ async function adapter(config: InternalAxiosRequestConfig): Promise<AxiosRespons
     await settle()
     return answer({})
   }
-  return answer(config.url?.endsWith('/documents') ? documents : { ...room })
+  const now = answer(config.url?.endsWith('/documents') ? documents : { ...room })
+  await hold
+  return now
 }
+
+/** While this is set, answers with lists wait for it, but have what was true before. */
+let hold: Promise<void> | undefined
 
 let app: App
 let page: HTMLElement
@@ -88,6 +99,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
   api.defaults.adapter = adapter
   opened = []
+  hold = undefined
   documents = [document_('a', 'First'), document_('b', 'Second')]
   room = {
     id: 'r', name: 'Room', description: '', owner_id: 'o', is_public: false, role: 'editor', is_member: true, created_at: '', updated_at: '',
@@ -183,4 +195,46 @@ it('does not ask when the changes are saved a moment later', async () => {
   await settle()
   expect(opened).toEqual(['a write', 'b write'])
   expect(ask).not.toHaveBeenCalled()
+})
+
+const titles = () => [...page.querySelectorAll('option')].map((o) => o.textContent)
+
+it('shows new and renamed documents of others while one is open', async () => {
+  await open()
+  documents = [document_('a', 'Renamed'), documents[1], document_('c', 'Fresh')]
+  vi.advanceTimersByTime(15_000)
+  await settle()
+  expect(titles()).toEqual(['Renamed', 'Second', 'Fresh'])
+
+  documents = documents.slice(0, 2)
+  window.dispatchEvent(new Event('focus'))
+  await settle()
+  expect(titles()).toEqual(['Renamed', 'Second'])
+  expect(opened, 'the editor stays').toEqual(['a write'])
+})
+
+it('says so when the list is the first to know that the document was deleted', async () => {
+  await open()
+  documents = [documents[1]]
+  window.dispatchEvent(new Event('focus'))
+  await settle()
+  expect(text()).toContain('"First" was deleted.')
+  expect(opened).toEqual(['a write', 'b write'])
+})
+
+it('keeps an own new document when an older list arrives late', async () => {
+  vi.stubGlobal('prompt', () => 'New')
+  await open()
+  let release = () => {}
+  hold = new Promise((resolve) => (release = resolve))
+  window.dispatchEvent(new Event('focus'))
+  await settle()
+  buttons().find((b) => b.textContent === 'New')!.click()
+  await settle()
+  await settle()
+  hold = undefined
+  release()
+  await settle()
+  expect(titles()).toEqual(['First', 'Second', 'New'])
+  expect(opened).toEqual(['a write', 'n write'])
 })

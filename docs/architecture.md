@@ -42,7 +42,7 @@ The exact messages are described at the top of [`backend/internal/ws/hub.go`](..
 | Visitor of a public room | yes, without the member list | no | no |
 | Everyone else | the room looks as if it did not exist | no | no |
 
-All checks are in `internal/room`, used by the REST API and the WebSocket. When rights end (member removed, room made private or deleted) open connections are closed at once, and the page says why the document is gone. The others may still see the name of that person for up to 30 seconds, as after a lost connection. A page without an open document has no connection; it asks every five seconds.
+All checks are in `internal/room`, used by the REST API and the WebSocket. When rights end (member removed, room made private or deleted) open connections are closed at once, and the page says why the document is gone. The others may still see the name of that person for up to 30 seconds, as after a lost connection. A page without an open document has no connection; it asks every five seconds. New and renamed documents of others appear within 15 seconds, because the page also asks while a document is open.
 
 An invite link works for everybody who has it, for seven days. When the owner removes a member, all links of the room end, because the removed person knows one; new links can be made at once. Leaving a room does not end them.
 
