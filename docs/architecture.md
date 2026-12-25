@@ -44,6 +44,8 @@ The exact messages are described at the top of [`backend/internal/ws/hub.go`](..
 
 All checks are in `internal/room`, used by the REST API and the WebSocket. When rights end (member removed, room made private or deleted) open connections are closed at once, and the page says why the document is gone. The others may still see the name of that person for up to 30 seconds, as after a lost connection. A page without an open document has no connection; it asks every five seconds.
 
+An invite link works for everybody who has it, for seven days. When the owner removes a member, all links of the room end, because the removed person knows one; new links can be made at once. Leaving a room does not end them.
+
 ## Accounts
 
 Passwords are stored as bcrypt hashes. Signing in starts a session, a row in the database, and gives an access token (24 hours) and a refresh token (7 days, renewed with use). Both are signed with a key that is created on first start and kept in the database, or with `JWT_SECRET` if set, and both are only valid while the session exists.

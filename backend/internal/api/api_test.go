@@ -316,6 +316,26 @@ func TestInvites(t *testing.T) {
 	assert.Equal(t, 404, s.register("late").call("POST", "/api/invites/"+inv.Token+"/accept", nil, nil))
 }
 
+func TestRemovedMemberCannotUseTheOldInvite(t *testing.T) {
+	s := newServer(t)
+	alice, bob, eve := s.register("alice"), s.register("bob"), s.register("eve")
+	r, _ := alice.newRoom(false)
+	var inv models.Invite
+	require.Equal(t, 201, alice.call("POST", "/api/rooms/"+r.ID+"/invites", gin.H{"role": "editor"}, &inv))
+	accept := "/api/invites/" + inv.Token + "/accept"
+	require.Equal(t, 200, bob.call("POST", accept, nil, nil))
+	require.Equal(t, 200, eve.call("POST", accept, nil, nil))
+
+	assert.Equal(t, 200, bob.call("DELETE", "/api/rooms/"+r.ID+"/members/"+bob.ID, nil, nil))
+	assert.Equal(t, 200, bob.call("POST", accept, nil, nil), "who left by himself may come back")
+
+	assert.Equal(t, 200, alice.call("DELETE", "/api/rooms/"+r.ID+"/members/"+eve.ID, nil, nil))
+	assert.Equal(t, 404, eve.call("POST", accept, nil, nil))
+	assert.Equal(t, 404, eve.call("GET", "/api/rooms/"+r.ID, nil, nil))
+	assert.Equal(t, 200, bob.call("GET", "/api/rooms/"+r.ID, nil, nil), "the others stay")
+	eve.joinAs(alice, r.ID, "viewer")
+}
+
 func TestPublicRoomIsReadOnlyForVisitors(t *testing.T) {
 	s := newServer(t)
 	alice, guest := s.register("alice"), s.register("guest")

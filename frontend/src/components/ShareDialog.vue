@@ -58,10 +58,14 @@ async function leave(path: string) {
 
 async function remove(member: RoomMember) {
   const self = member.user_id === auth.user?.id
-  if (!confirm(self ? `Leave the room "${props.room.name}"?` : `Remove ${member.name} from this room?`)) return
+  const question = self
+    ? `Leave the room "${props.room.name}"?`
+    : `Remove ${member.name} from this room? All invite links made so far stop working.`
+  if (!confirm(question)) return
   const path = `/rooms/${props.room.id}/members/${member.user_id}`
   if (self) return leave(path)
   await api.delete(path)
+  link.value = ''
   await loadMembers()
 }
 

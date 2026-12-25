@@ -163,7 +163,8 @@ func (s *Service) Members(userID, roomID string) ([]models.RoomMember, error) {
 }
 
 // RemoveMember takes a member out of a room. The owner may remove others, everyone
-// else may leave.
+// else may leave. Removing somebody also ends the invite links of the room, because the
+// removed member knows one of them.
 func (s *Service) RemoveMember(userID, roomID, memberID string) error {
 	r, err := s.Get(userID, roomID)
 	if err != nil {
@@ -172,14 +173,26 @@ func (s *Service) RemoveMember(userID, roomID, memberID string) error {
 	if memberID == r.OwnerID || (userID != memberID && r.Role != models.RoleOwner) {
 		return ErrForbidden
 	}
-	res, err := s.db.Exec(`DELETE FROM members WHERE room_id = ? AND user_id = ?`, roomID, memberID)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil || n > 0 {
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(`DELETE FROM members WHERE room_id = ? AND user_id = ?`, roomID, memberID)
+	if err != nil {
 		return err
 	}
-	return ErrNotFound
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	if userID != memberID {
+		if _, err := tx.Exec(`DELETE FROM invites WHERE room_id = ?`, roomID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // Invite creates a link token for new editors or viewers. Only the owner may do that.
