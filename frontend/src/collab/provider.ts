@@ -17,9 +17,18 @@ const JOINED = 4
 
 const OPEN = 1 // WebSocket.OPEN
 
+const CLOSE_LOST = 1006
 const CLOSE_UNAUTHORIZED = 4401
 const CLOSE_FORBIDDEN = 4403
 const CLOSE_NOT_FOUND = 4404
+
+/** The server is heard every 30 seconds, with a message of kind 5 if there is nothing else. */
+const SILENCE = 75_000
+/** How long opening a document may take. */
+const OPENING = 60_000
+/** How long the server may take to confirm a change, and how much longer per byte on a slow line. */
+const CONFIRM = 15_000
+const CONFIRM_PER_BYTE = 1 / 50
 
 /** Once a document has this many stored updates, a browser replaces them by one. */
 const COMPACT_AFTER = 200
@@ -90,6 +99,10 @@ export class CollabProvider {
   private ws: WebSocket | null = null
   private synced = false
   private unstored = 0
+  /** Sizes of the updates that the server has not confirmed yet. */
+  private sent: number[] = []
+  private confirmTimer: ReturnType<typeof setTimeout> | undefined
+  private silenceTimer: ReturnType<typeof setTimeout> | undefined
   private unsaved = false
   private attempts = 0
   private timer: ReturnType<typeof setTimeout> | undefined
@@ -102,11 +115,15 @@ export class CollabProvider {
     this.connect()
   }
 
-  /** Try again now, for example because the network is back. */
+  /**
+   * Connect again now, because the network is back. A connection from before may be dead
+   * without the browser knowing it, so it is replaced.
+   */
   reconnect() {
-    if (this.ended || this.ws) return
+    if (this.ended) return
     clearTimeout(this.timer)
     this.attempts = 0
+    this.disconnect()
     this.connect()
   }
 
@@ -117,8 +134,35 @@ export class CollabProvider {
     clearTimeout(this.timer)
     this.options.doc.off('update', this.onDocUpdate)
     this.options.awareness.off('update', this.onAwarenessUpdate)
-    this.ws?.close()
+    this.disconnect()
+  }
+
+  /** Forgets the connection, if there is one. */
+  private disconnect() {
+    clearTimeout(this.confirmTimer)
+    clearTimeout(this.silenceTimer)
+    const { ws } = this
     this.ws = null
+    this.synced = false
+    this.sent = []
+    ws?.close()
+    const { awareness, doc } = this.options
+    removeAwarenessStates(awareness, [...awareness.getStates().keys()].filter((id) => id !== doc.clientID), this)
+  }
+
+  /** The line is dead although the browser has not noticed. */
+  private lost = () => void this.onClose(CLOSE_LOST)
+
+  private expectMessage(within: number) {
+    clearTimeout(this.silenceTimer)
+    this.silenceTimer = setTimeout(this.lost, within)
+  }
+
+  private expectConfirmation() {
+    clearTimeout(this.confirmTimer)
+    if (!this.sent.length) return
+    const bytes = this.sent.reduce((sum, size) => sum + size, 0)
+    this.confirmTimer = setTimeout(this.lost, CONFIRM + bytes * CONFIRM_PER_BYTE)
   }
 
   private connect() {
@@ -126,6 +170,7 @@ export class CollabProvider {
     const ws = new (this.options.WebSocketClass ?? WebSocket)(this.options.url)
     ws.binaryType = 'arraybuffer'
     this.ws = ws
+    this.expectMessage(OPENING)
     ws.onopen = () => ws.send(JSON.stringify({ token: this.options.getToken(), document: this.options.documentId }))
     ws.onmessage = (event: MessageEvent) => {
       if (this.ws === ws) this.onMessage(new Uint8Array(event.data as ArrayBuffer))
@@ -136,11 +181,7 @@ export class CollabProvider {
   }
 
   private async onClose(code: number) {
-    this.ws = null
-    this.synced = false
-    const { awareness, doc } = this.options
-    removeAwarenessStates(awareness, [...awareness.getStates().keys()].filter((id) => id !== doc.clientID), this)
-
+    this.disconnect()
     if (code === CLOSE_FORBIDDEN || code === CLOSE_NOT_FOUND) return this.deny()
     this.options.onStatus?.('offline')
 
@@ -169,6 +210,7 @@ export class CollabProvider {
 
   private onMessage(message: Uint8Array) {
     const { doc, awareness } = this.options
+    this.expectMessage(SILENCE)
     switch (message[0]) {
       case UPDATE:
         Y.applyUpdate(doc, message.subarray(9), this)
@@ -185,6 +227,8 @@ export class CollabProvider {
         break
       case STORED:
         this.unstored--
+        this.sent.shift()
+        this.expectConfirmation()
         this.reportUnsaved()
         break
       case JOINED:
@@ -230,6 +274,8 @@ export class CollabProvider {
   private sendUpdate(update: Uint8Array) {
     this.ws?.send(withHeader(UPDATE, update))
     this.unstored++
+    this.sent.push(update.length)
+    if (this.sent.length === 1) this.expectConfirmation()
   }
 
   private sendAwareness(clients: number[]) {

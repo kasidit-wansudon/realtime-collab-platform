@@ -62,25 +62,30 @@ class FakeSocket {
   onmessage?: (e: { data: ArrayBuffer }) => void
   onclose?: (e: { code: number }) => void
   private open = false
+  private closed = false
+  /** The line is dead, but neither side has noticed. */
+  dead = false
   get readyState() {
     return this.open ? 1 : 3
   }
 
   constructor() {
     setTimeout(() => {
+      if (this.closed) return
       if (!server.up) return this.drop(1006)
       this.open = true
       this.onopen?.()
     })
   }
   send(data: string | Uint8Array) {
-    if (this.open) server.receive(this, data)
+    if (this.open && !this.dead) server.receive(this, data)
   }
   deliver(data: Uint8Array) {
-    setTimeout(() => this.open && this.onmessage?.({ data: data.slice().buffer as ArrayBuffer }))
+    setTimeout(() => this.open && !this.dead && this.onmessage?.({ data: data.slice().buffer as ArrayBuffer }))
   }
   drop(code: number) {
     this.open = false
+    this.closed = true
     server.sockets.delete(this)
     setTimeout(() => this.onclose?.({ code }))
   }
@@ -161,6 +166,49 @@ describe('CollabProvider', () => {
     expect(b.text.toString()).toBe('A ! one three')
     expect(server.text()).toBe('A ! one three')
     expect([a.seen.unsaved, b.seen.unsaved]).toEqual([false, false])
+  })
+
+  it('connects again when the line has died without a word', async () => {
+    const a = browser() // writes, so it misses the answer
+    const b = browser() // only reads
+    await settle()
+    server.sockets.forEach((s) => (s.dead = true))
+    a.text.insert(0, 'hello')
+    await settle(10_000)
+    expect(a.seen.unsaved).toBe(true)
+    await settle(10_000)
+    expect(a.seen).toEqual({ status: 'online', unsaved: false })
+    expect(server.text()).toBe('hello')
+    expect(b.text.toString()).toBe('')
+    await settle(60_000)
+    expect(b.text.toString()).toBe('hello')
+  })
+
+  it('replaces the connection when the browser reports that the network is back', async () => {
+    const a = browser()
+    await settle()
+    server.sockets.forEach((s) => (s.dead = true))
+    a.text.insert(0, 'hello')
+    a.provider.reconnect()
+    await settle()
+    expect(a.seen).toEqual({ status: 'online', unsaved: false })
+    expect(server.text()).toBe('hello')
+  })
+
+  it('keeps a quiet connection and gives a large change on a slow line its time', async () => {
+    const a = browser()
+    await settle()
+    const [first] = server.sockets
+    for (let i = 0; i < 10; i++) {
+      await settle(30_000)
+      first.deliver(new Uint8Array([5]))
+    }
+    const receive = vi.spyOn(server, 'receive').mockImplementation(() => {})
+    a.text.insert(0, 'x'.repeat(3_000_000))
+    await settle(50_000)
+    receive.mockRestore()
+    expect(a.seen).toEqual({ status: 'online', unsaved: true })
+    expect([...server.sockets]).toEqual([first])
   })
 
   it('sends nothing when there is nothing new', async () => {

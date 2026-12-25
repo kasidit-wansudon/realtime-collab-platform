@@ -1,9 +1,14 @@
 package ws
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
@@ -64,4 +69,29 @@ func TestCursorsDoNotDisconnectSlowBrowsers(t *testing.T) {
 	}
 	assert.Zero(t, slow.code, "still connected")
 	assert.Len(t, slow.send, sendBuffer/2, "the other half is left for changes of the text")
+}
+
+func TestQuietConnectionShowsThatItIsAlive(t *testing.T) {
+	defer func(before time.Duration) { pingPeriod = before }(pingPeriod)
+	pingPeriod = 20 * time.Millisecond
+
+	ended := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(ended)
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if assert.NoError(t, err) {
+			(&client{conn: conn, done: make(chan struct{}), expires: time.Now().Add(time.Minute)}).writeLoop()
+		}
+	}))
+	defer srv.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	for range 2 {
+		_, msg, err := conn.ReadMessage()
+		require.NoError(t, err)
+		assert.Equal(t, []byte{msgAlive}, msg)
+	}
+	require.NoError(t, conn.Close())
+	<-ended
 }

@@ -10,6 +10,8 @@
 //	  all updates up to that number           updates, each with its length before it
 //	                                        3 number: your update is stored
 //	                                        4 somebody joined: send your awareness again
+//	                                        5 nothing, sent every 30 seconds: a browser that
+//	                                          hears nothing knows that the line is dead
 //
 // Numbers are 8 bytes, lengths 4 bytes, big endian.
 package ws
@@ -35,11 +37,12 @@ const (
 	writeWait      = 10 * time.Second
 	helloWait      = 10 * time.Second
 	pongWait       = 60 * time.Second
-	pingPeriod     = 30 * time.Second
 	maxMessageSize = 16 << 20
 	maxAwareness   = 16 << 10 // a name, a colour and a cursor need a few hundred bytes
 	sendBuffer     = 256
 )
+
+var pingPeriod = 30 * time.Second // shorter in tests
 
 // Kinds of binary messages.
 const (
@@ -49,6 +52,7 @@ const (
 	msgSync      = 2 // to the browser
 	msgStored    = 3
 	msgJoined    = 4
+	msgAlive     = 5
 )
 
 // Close codes that tell the browser not to try again with the same data.
@@ -404,7 +408,12 @@ func (c *client) writeLoop() {
 			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			err = c.conn.WriteMessage(websocket.BinaryMessage, msg)
 		case <-ping.C:
-			err = c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait))
+			// The ping tells the server that the browser is there; scripts cannot see it.
+			// The message tells the browser the same about the server.
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err = c.conn.WriteMessage(websocket.BinaryMessage, []byte{msgAlive}); err == nil {
+				err = c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait))
+			}
 		case <-expired.C:
 			c.close(CloseUnauthorized, "token expired")
 		case <-c.done:
