@@ -107,21 +107,31 @@ func (s *Service) Register(email, password, name string) (*models.User, error) {
 	return user, nil
 }
 
-// Login checks an address and password.
-func (s *Service) Login(email, password string) (*models.User, error) {
+// Login checks an address and password and starts a session.
+func (s *Service) Login(email, password string) (*models.User, *Tokens, error) {
 	var id, hash string
 	err := s.db.QueryRow(`SELECT id, password_hash FROM users WHERE email = ?`, strings.TrimSpace(email)).Scan(&id, &hash)
 	if errors.Is(err, sql.ErrNoRows) {
 		_ = bcrypt.CompareHashAndPassword(s.dummy, []byte(password))
-		return nil, ErrBadCredentials
+		return nil, nil, ErrBadCredentials
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
-		return nil, ErrBadCredentials
+		return nil, nil, ErrBadCredentials
 	}
-	return s.User(id)
+	// The password may have been changed since the hash was read. A session that starts
+	// now would then survive the end of all sessions.
+	tokens, err := s.newSession(id, hash)
+	if errors.Is(err, ErrWrongPassword) {
+		return nil, nil, ErrBadCredentials
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	user, err := s.User(id)
+	return user, tokens, err
 }
 
 // User returns the account with the given ID.
@@ -140,19 +150,35 @@ type execer interface {
 	Exec(query string, args ...any) (sql.Result, error)
 }
 
-// StartSession signs a user in.
+// StartSession signs a user in who has just signed up.
 func (s *Service) StartSession(userID string) (*Tokens, error) {
+	hash, err := s.passwordHash("id", userID)
+	if err != nil {
+		return nil, err
+	}
+	return s.newSession(userID, hash)
+}
+
+func (s *Service) newSession(userID, hash string) (*Tokens, error) {
 	if _, err := s.db.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, s.now().Unix()); err != nil {
 		return nil, err
 	}
-	return s.startSession(s.db, userID)
+	return s.startSession(s.db, userID, hash)
 }
 
-func (s *Service) startSession(db execer, userID string) (*Tokens, error) {
+// startSession returns ErrWrongPassword when hash is no longer that of the password.
+func (s *Service) startSession(db execer, userID, hash string) (*Tokens, error) {
 	id := uuid.NewString()
-	if _, err := db.Exec(`INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)`,
-		id, userID, s.now().Add(refreshLifetime).Unix()); err != nil {
+	res, err := db.Exec(`INSERT INTO sessions (id, user_id, expires_at)
+		SELECT ?, id, ? FROM users WHERE id = ? AND password_hash = ?`,
+		id, s.now().Add(refreshLifetime).Unix(), userID, hash)
+	if err != nil {
 		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, ErrWrongPassword
 	}
 	return s.issueTokens(id, userID)
 }
@@ -214,7 +240,7 @@ func (s *Service) ChangePassword(userID, current, password string) (*Tokens, err
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
 		return nil, err
 	}
-	tokens, err := s.startSession(tx, userID)
+	tokens, err := s.startSession(tx, userID, string(hash))
 	if err != nil {
 		return nil, err
 	}

@@ -132,12 +132,7 @@ type session struct {
 // auth.KnownDevice, so it may also be used without HTTPS.
 const deviceCookie = "device"
 
-// startSession answers with a new session after signing in or up.
-func (h *Handler) startSession(c *gin.Context, status int, user *models.User) {
-	tokens, err := h.auth.StartSession(user.ID)
-	h.sendSession(c, status, tokens, user, err)
-}
-
+// sendSession answers with a new session after signing in or up, or with the error.
 func (h *Handler) sendSession(c *gin.Context, status int, tokens *auth.Tokens, user *models.User, err error) {
 	if err != nil {
 		fail(c, err)
@@ -186,7 +181,8 @@ func (h *Handler) Register(c *gin.Context) {
 		fail(c, err)
 		return
 	}
-	h.startSession(c, http.StatusCreated, user)
+	tokens, err := h.auth.StartSession(user.ID)
+	h.sendSession(c, http.StatusCreated, tokens, user, err)
 }
 
 // Login authenticates a user and returns tokens.
@@ -206,15 +202,11 @@ func (h *Handler) Login(c *gin.Context) {
 	if !allowed(c, uses) {
 		return
 	}
-	user, err := h.auth.Login(req.Email, req.Password)
+	user, tokens, err := h.auth.Login(req.Email, req.Password)
 	if !errors.Is(err, auth.ErrBadCredentials) {
 		limit.ReturnAll(uses...)
 	}
-	if err != nil {
-		fail(c, err)
-		return
-	}
-	h.startSession(c, http.StatusOK, user)
+	h.sendSession(c, http.StatusOK, tokens, user, err)
 }
 
 // RefreshToken issues new tokens for a refresh token.
