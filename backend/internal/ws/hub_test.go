@@ -1,0 +1,51 @@
+package ws
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/auth"
+	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/crdt"
+	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/room"
+	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/store"
+)
+
+// The password may change between the check of the token and the entry in the hub.
+func TestSessionEndsWhileJoining(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	require.NoError(t, err)
+	defer db.Close()
+	authSvc, err := auth.NewService(db, "secret", bcrypt.MinCost)
+	require.NoError(t, err)
+	rooms := room.NewService(db)
+	hub := NewHub(authSvc, rooms, crdt.NewLog(db))
+
+	user, err := authSvc.Register("alice@example.com", "password", "Alice")
+	require.NoError(t, err)
+	r, err := rooms.Create(user.ID, "Room", "", false)
+	require.NoError(t, err)
+	docs, err := rooms.Documents(user.ID, r.ID)
+	require.NoError(t, err)
+	tokens, err := authSvc.StartSession(user.ID)
+	require.NoError(t, err)
+
+	checked := func() *client {
+		session, err := authSvc.ValidateAccess(tokens.Access)
+		require.NoError(t, err)
+		return &client{send: make(chan []byte, 1), done: make(chan struct{}), session: session.ID, userID: user.ID, docID: docs[0].ID}
+	}
+	before, after := checked(), checked()
+	assert.True(t, hub.join(before))
+
+	_, err = authSvc.ChangePassword(user.ID, "password", "a new password")
+	require.NoError(t, err)
+	hub.SignOut(user.ID)
+	assert.Equal(t, CloseUnauthorized, before.code)
+	assert.False(t, hub.join(after))
+	assert.Equal(t, CloseUnauthorized, after.code)
+	assert.Equal(t, 1, hub.Online(docs[0].ID))
+}

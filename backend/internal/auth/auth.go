@@ -2,6 +2,8 @@
 package auth
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/models"
@@ -19,9 +22,11 @@ import (
 const (
 	accessLifetime  = 24 * time.Hour
 	refreshLifetime = 7 * 24 * time.Hour
+	deviceLifetime  = 180 * 24 * time.Hour
 
 	kindAccess  = "access"
 	kindRefresh = "refresh"
+	kindDevice  = "device"
 )
 
 var (
@@ -29,14 +34,24 @@ var (
 	ErrEmailTaken = errors.New("email is already registered")
 	// ErrBadCredentials does not tell whether the address or the password is wrong.
 	ErrBadCredentials = errors.New("wrong email or password")
+	// ErrWrongPassword is returned when a signed-in user gives a wrong current password.
+	ErrWrongPassword = errors.New("the current password is wrong")
 	// ErrInvalidToken is returned for tokens that are forged, expired or of the wrong kind.
 	ErrInvalidToken = errors.New("invalid or expired token")
 )
 
-// Claims is the content of a token. The subject is the user ID.
+// Claims is the content of a token. The subject is the user ID, the ID that of the
+// session or device.
 type Claims struct {
 	Kind string `json:"kind"`
 	jwt.RegisteredClaims
+}
+
+// Session is one signed-in browser.
+type Session struct {
+	ID      string
+	UserID  string
+	Expires time.Time // when the token that was shown expires
 }
 
 // Tokens is what a user gets after signing in.
@@ -50,6 +65,7 @@ type Service struct {
 	db     *sql.DB
 	secret []byte
 	cost   int
+	now    func() time.Time
 	dummy  []byte // compared when the address is unknown, so that both cases take equally long
 }
 
@@ -62,7 +78,7 @@ func NewService(db *sql.DB, secret string, cost int) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Service{db: db, secret: []byte(secret), cost: cost, dummy: dummy}, nil
+	return &Service{db: db, secret: []byte(secret), cost: cost, now: time.Now, dummy: dummy}, nil
 }
 
 // Register creates an account.
@@ -119,66 +135,224 @@ func (s *Service) User(id string) (*models.User, error) {
 	return u, err
 }
 
-// IssueTokens signs an access and a refresh token for a user.
-func (s *Service) IssueTokens(userID string) (*Tokens, error) {
-	access, err := s.sign(userID, kindAccess, accessLifetime)
+// execer is the database or a transaction.
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+// StartSession signs a user in.
+func (s *Service) StartSession(userID string) (*Tokens, error) {
+	if _, err := s.db.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, s.now().Unix()); err != nil {
+		return nil, err
+	}
+	return s.startSession(s.db, userID)
+}
+
+func (s *Service) startSession(db execer, userID string) (*Tokens, error) {
+	id := uuid.NewString()
+	if _, err := db.Exec(`INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)`,
+		id, userID, s.now().Add(refreshLifetime).Unix()); err != nil {
+		return nil, err
+	}
+	return s.issueTokens(id, userID)
+}
+
+// Refresh continues the session of a refresh token with new tokens.
+func (s *Service) Refresh(token string) (*Tokens, *models.User, error) {
+	session, err := s.validate(token, kindRefresh)
+	if err != nil {
+		return nil, nil, err
+	}
+	res, err := s.db.Exec(`UPDATE sessions SET expires_at = ? WHERE id = ?`,
+		s.now().Add(refreshLifetime).Unix(), session.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, nil, err
+	} else if n == 0 {
+		return nil, nil, ErrInvalidToken
+	}
+	user, err := s.User(session.UserID)
+	if err != nil {
+		return nil, nil, err
+	}
+	tokens, err := s.issueTokens(session.ID, session.UserID)
+	return tokens, user, err
+}
+
+// ChangePassword sets a new password and ends all sessions of the user, also the one
+// that asks: somebody else may have a copy of its tokens. It gets a new one.
+func (s *Service) ChangePassword(userID, current, password string) (*Tokens, error) {
+	old, err := s.passwordHash("id", userID)
 	if err != nil {
 		return nil, err
 	}
-	refresh, err := s.sign(userID, kindRefresh, refreshLifetime)
+	if bcrypt.CompareHashAndPassword([]byte(old), []byte(current)) != nil {
+		return nil, ErrWrongPassword
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), s.cost)
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Two changes at the same time: the second one no longer knows the current password.
+	res, err := tx.Exec(`UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?`, string(hash), userID, old)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, ErrWrongPassword
+	}
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
+		return nil, err
+	}
+	tokens, err := s.startSession(tx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return tokens, tx.Commit()
+}
+
+// passwordHash finds the hash by "id" or "email".
+func (s *Service) passwordHash(column, value string) (hash string, err error) {
+	err = s.db.QueryRow(`SELECT password_hash FROM users WHERE `+column+` = ?`, value).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrInvalidToken
+	}
+	return hash, err
+}
+
+func (s *Service) issueTokens(sessionID, userID string) (*Tokens, error) {
+	access, err := s.sign(s.secret, kindAccess, sessionID, userID, accessLifetime)
+	if err != nil {
+		return nil, err
+	}
+	refresh, err := s.sign(s.secret, kindRefresh, sessionID, userID, refreshLifetime)
 	if err != nil {
 		return nil, err
 	}
 	return &Tokens{Access: access, Refresh: refresh}, nil
 }
 
-func (s *Service) sign(userID, kind string, lifetime time.Duration) (string, error) {
-	now := time.Now()
+func (s *Service) sign(key []byte, kind, id, userID string, lifetime time.Duration) (string, error) {
+	now := s.now()
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, &Claims{
 		Kind: kind,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        id,
 			Subject:   userID,
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(now.Add(lifetime)),
 		},
-	}).SignedString(s.secret)
+	}).SignedString(key)
 }
 
-// ValidateAccess checks an access token and returns the user ID and the expiry.
-func (s *Service) ValidateAccess(token string) (userID string, expires time.Time, err error) {
-	return s.validate(token, kindAccess)
-}
-
-// ValidateRefresh checks a refresh token and returns the user ID.
-func (s *Service) ValidateRefresh(token string) (string, error) {
-	userID, _, err := s.validate(token, kindRefresh)
-	return userID, err
-}
-
-func (s *Service) validate(token, kind string) (string, time.Time, error) {
-	claims := &Claims{}
-	_, err := jwt.ParseWithClaims(token, claims, func(*jwt.Token) (any, error) { return s.secret, nil },
-		jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
-	if err != nil || claims.Kind != kind || claims.Subject == "" {
-		return "", time.Time{}, ErrInvalidToken
+// ValidateAccess checks an access token and that its session has not ended.
+func (s *Service) ValidateAccess(token string) (*Session, error) {
+	session, err := s.validate(token, kindAccess)
+	if err != nil {
+		return nil, err
 	}
-	return claims.Subject, claims.ExpiresAt.Time, nil
+	return session, s.Active(session.ID)
 }
 
-const userKey = "userID"
+// Active returns ErrInvalidToken when a session has ended.
+func (s *Service) Active(sessionID string) error {
+	var found int
+	err := s.db.QueryRow(`SELECT 1 FROM sessions WHERE id = ?`, sessionID).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrInvalidToken
+	}
+	return err
+}
+
+func (s *Service) validate(token, kind string) (*Session, error) {
+	claims, err := s.parse(s.secret, token, kind)
+	if err != nil {
+		return nil, err
+	}
+	return &Session{ID: claims.ID, UserID: claims.Subject, Expires: claims.ExpiresAt.Time}, nil
+}
+
+func (s *Service) parse(key []byte, token, kind string) (*Claims, error) {
+	claims := &Claims{}
+	_, err := jwt.ParseWithClaims(token, claims, func(*jwt.Token) (any, error) { return key, nil },
+		jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired(), jwt.WithTimeFunc(s.now))
+	if err != nil || claims.Kind != kind || claims.Subject == "" || claims.ID == "" {
+		return nil, ErrInvalidToken
+	}
+	return claims, nil
+}
+
+// --- Known devices ---
+//
+// A browser that has signed in to an account keeps a device token for it. It gives no
+// access. It only shows that the owner has used this browser, so that wrong passwords
+// tried elsewhere do not keep the owner out. The password hash is part of the key:
+// changing the password makes all browsers unknown again.
+
+func (s *Service) deviceKey(hash string) []byte {
+	mac := hmac.New(sha256.New, s.secret)
+	mac.Write([]byte(kindDevice + hash))
+	return mac.Sum(nil)
+}
+
+// DeviceToken makes a token for the browser in which a user has just signed in.
+func (s *Service) DeviceToken(userID string) (token string, lifetime time.Duration, err error) {
+	hash, err := s.passwordHash("id", userID)
+	if err != nil {
+		return "", 0, err
+	}
+	token, err = s.sign(s.deviceKey(hash), kindDevice, uuid.NewString(), userID, deviceLifetime)
+	return token, deviceLifetime, err
+}
+
+// KnownDevice returns the ID of a device token if it belongs to the account with the
+// given address.
+func (s *Service) KnownDevice(token, email string) (id string, ok bool) {
+	hash, err := s.passwordHash("email", strings.TrimSpace(email))
+	if err != nil {
+		return "", false
+	}
+	claims, err := s.parse(s.deviceKey(hash), token, kindDevice)
+	if err != nil {
+		return "", false
+	}
+	return claims.ID, true
+}
+
+const sessionKey = "session"
 
 // Middleware lets only requests with a valid access token pass.
 func (s *Service) Middleware(c *gin.Context) {
 	scheme, token, _ := strings.Cut(c.GetHeader("Authorization"), " ")
-	userID, _, err := s.ValidateAccess(token)
+	session, err := s.ValidateAccess(token)
+	if err != nil && !errors.Is(err, ErrInvalidToken) {
+		log.Error().Err(err).Msg("cannot check the session")
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+		return
+	}
 	if err != nil || !strings.EqualFold(scheme, "Bearer") {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": ErrInvalidToken.Error()})
 		return
 	}
-	c.Set(userKey, userID)
+	c.Set(sessionKey, session)
+}
+
+// Current returns the session that Middleware found.
+func Current(c *gin.Context) *Session {
+	return c.MustGet(sessionKey).(*Session)
 }
 
 // UserID returns the user that Middleware found.
 func UserID(c *gin.Context) string {
-	return c.GetString(userKey)
+	return Current(c).UserID
 }

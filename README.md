@@ -15,6 +15,7 @@ Portfolio project, started in March 2026 and completed in December 2026. It work
 - Rooms with several documents; invite others with a link, as editor or as reader
 - Public rooms that everyone with an account can read
 - Live Markdown preview, saved versions that can be restored
+- Repeated attempts to sign in are slowed down; changing the password signs out all other browsers
 - Works on phones and computers
 
 ## Run it
@@ -42,7 +43,16 @@ To see it work, open a room in one browser window, click "Share", and open the l
 | `PORT`       | `8080`           | port of the server                                               |
 | `DB_PATH`    | `data/collab.db` | SQLite file, created on first start (in Docker `/data/collab.db`) |
 | `JWT_SECRET` | random, kept in the database | key for signing tokens                               |
+| `TRUSTED_PROXIES` | nobody      | addresses or networks of the proxies in front, separated by commas, see below |
 | `ENV`        |                  | `production` writes logs as JSON                                 |
+
+## Behind a proxy
+
+Attempts to sign in are counted by address, so the server has to know the address of the visitor. By default it takes the one that connects and ignores the `X-Forwarded-For` header, because every visitor can send one.
+
+- With Docker nothing is to do: nginx sets the header, and the backend believes the private networks that Docker uses. (Docker Desktop on a Mac or on Windows shows all visitors under one address, so they share the attempts. That is enough for trying it out.)
+- If you put another proxy in front of that nginx, for example for HTTPS, tell nginx to believe it with `set_real_ip_from` and `real_ip_header X-Forwarded-For` in `deployments/nginx.conf`. Without that all visitors have the same address and share the same few attempts.
+- If a proxy talks to the Go server directly, put its address into `TRUSTED_PROXIES`, and only that one.
 
 ## Test
 
@@ -50,7 +60,7 @@ To see it work, open a room in one browser window, click "Share", and open the l
 make test
 ```
 
-The Go tests start the complete server and check accounts, rights and editing over real WebSockets, including a restart. The frontend tests check the synchronisation: offline changes on both sides, compaction, expired tokens.
+The Go tests start the complete server and check accounts, the limits for attempts, rights and editing over real WebSockets, including a restart. The frontend tests check the synchronisation (offline changes on both sides, compaction, expired tokens), changing the password, and what a page shows when somebody else deletes the document or the room.
 
 ## Where things are
 
@@ -58,6 +68,7 @@ The Go tests start the complete server and check accounts, rights and editing ov
 backend/cmd/server        start and shutdown
 backend/internal/api      REST routes
 backend/internal/auth     accounts and tokens
+backend/internal/limit    limits for attempts, address of the visitor
 backend/internal/room     rooms, documents, versions and who may do what
 backend/internal/ws       WebSocket hub, description of the messages
 backend/internal/crdt     stored updates
@@ -72,7 +83,9 @@ deployments/              Docker files
 ## What it does not do
 
 - One server process only, see [Limits](docs/architecture.md#limits)
-- Email addresses are not verified, forgotten passwords cannot be reset, and there is no limit on sign-in attempts. Put it behind HTTPS and a rate limit before opening it to the internet
+- Email addresses are not verified and forgotten passwords cannot be reset, because the server sends no email
+- No HTTPS of its own. Put a proxy with HTTPS in front before opening it to the internet
+- Attempts are only limited for signing in, signing up and changing the password, not for other requests
 - No file uploads, no comments, no sign-in with Google
 
 ## License

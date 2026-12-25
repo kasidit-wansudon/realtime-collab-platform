@@ -73,6 +73,7 @@ type client struct {
 	once    sync.Once
 	code    int
 	reason  string
+	session string
 	userID  string
 	docID   string
 	roomID  string
@@ -136,6 +137,20 @@ func (h *Hub) Disconnect(roomID, docID, userID string) {
 	}
 }
 
+// SignOut closes all connections of a user whose sessions ended. A browser that has a
+// new session connects again.
+func (h *Hub) SignOut(userID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, clients := range h.docs {
+		for c := range clients {
+			if c.userID == userID {
+				c.close(CloseUnauthorized, "session ended")
+			}
+		}
+	}
+}
+
 // Recheck makes all browsers in a room connect again, which checks their rights.
 func (h *Hub) Recheck(roomID string) {
 	h.mu.Lock()
@@ -193,13 +208,23 @@ func (h *Hub) hello(conn *websocket.Conn) *client {
 		c.close(CloseUnauthorized, "expected a token")
 		return c
 	}
-	userID, expires, err := h.auth.ValidateAccess(hello.Token)
+	session, err := h.auth.ValidateAccess(hello.Token)
 	if err != nil {
-		c.close(CloseUnauthorized, "token expired")
+		h.refuse(c, err)
 		return c
 	}
-	c.userID, c.docID, c.expires = userID, hello.Document, expires
+	c.session, c.userID, c.docID, c.expires = session.ID, session.UserID, hello.Document, session.Expires
 	return c
+}
+
+// refuse closes a connection whose session cannot be used.
+func (h *Hub) refuse(c *client, err error) {
+	if errors.Is(err, auth.ErrInvalidToken) {
+		c.close(CloseUnauthorized, "session ended")
+		return
+	}
+	log.Error().Err(err).Msg("cannot check the session")
+	c.close(websocket.CloseInternalServerErr, "cannot check the session")
 }
 
 // join checks the rights of the user, sends the stored document and registers the
@@ -217,7 +242,12 @@ func (h *Hub) join(c *client) bool {
 		return false
 	}
 
-	// Checked under the lock: rights that end after this are seen by Disconnect.
+	// Checked under the lock: sessions and rights that end after this are seen by
+	// SignOut and Disconnect.
+	if err := h.auth.Active(c.session); err != nil {
+		h.refuse(c, err)
+		return false
+	}
 	doc, role, err := h.rooms.Document(c.userID, c.docID)
 	if errors.Is(err, room.ErrNotFound) {
 		c.close(CloseNotFound, "no such document")

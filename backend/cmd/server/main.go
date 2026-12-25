@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -17,6 +18,7 @@ import (
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/api"
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/auth"
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/crdt"
+	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/limit"
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/room"
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/store"
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/ws"
@@ -34,6 +36,10 @@ func main() {
 }
 
 func run() error {
+	proxies, err := limit.ParseProxies(os.Getenv("TRUSTED_PROXIES"))
+	if err != nil {
+		return fmt.Errorf("TRUSTED_PROXIES: %w", err)
+	}
 	db, err := store.Open(getEnv("DB_PATH", "data/collab.db"))
 	if err != nil {
 		return err
@@ -55,7 +61,7 @@ func run() error {
 
 	srv := &http.Server{
 		Addr:              ":" + getEnv("PORT", "8080"),
-		Handler:           api.NewHandler(authService, roomService, hub).Router(),
+		Handler:           api.NewHandler(authService, roomService, hub, proxies).Router(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,

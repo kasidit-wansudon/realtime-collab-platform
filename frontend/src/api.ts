@@ -28,6 +28,7 @@ export function saveSession(session: Session | null) {
 }
 
 let renewal: Promise<string | null> | null = null
+let passwordChange: Promise<void> | null = null
 
 /** Returns a new access token, or null when the user has to sign in again. */
 export function renewToken(): Promise<string | null> {
@@ -41,6 +42,11 @@ export function renewToken(): Promise<string | null> {
     } catch (e) {
       // Only a refusal ends the session, not a server that cannot be reached.
       if (e instanceof AxiosError && e.response?.status === 401) {
+        // A password change here or in another tab ends the old session everywhere,
+        // perhaps before this tab has the new one.
+        await passwordChange?.catch(() => {})
+        const current = readSession()
+        if (current && current.refresh_token !== session.refresh_token) return current.token
         saveSession(null)
         return null
       }
@@ -50,6 +56,19 @@ export function renewToken(): Promise<string | null> {
     renewal = null
   })
   return renewal
+}
+
+/** Changes the password. The server ends all sessions and gives this browser a new one. */
+export async function changePassword(current: string, password: string) {
+  // Requests to /auth/ are not repeated with a new token, so get one before.
+  if (!(await renewToken())) throw new Error('Your session has ended. Please sign in again.')
+  passwordChange = api
+    .post<Session>('/auth/password', { current_password: current, new_password: password })
+    .then(({ data }) => saveSession(data))
+    .finally(() => {
+      passwordChange = null
+    })
+  await passwordChange
 }
 
 api.interceptors.request.use((config) => {

@@ -23,6 +23,7 @@ import (
 
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/auth"
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/crdt"
+	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/limit"
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/models"
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/room"
 	"github.com/kasidit-wansudon/realtime-collab-platform/backend/internal/store"
@@ -42,7 +43,8 @@ type server struct {
 	hub *ws.Hub
 }
 
-func start(t *testing.T, path string) *server {
+// start runs a server that believes the proxies in the list, for example "127.0.0.1".
+func start(t *testing.T, path, trusted string) *server {
 	t.Helper()
 	db, err := store.Open(path)
 	require.NoError(t, err)
@@ -50,9 +52,11 @@ func start(t *testing.T, path string) *server {
 	require.NoError(t, err)
 	authSvc, err := auth.NewService(db, secret, bcrypt.MinCost)
 	require.NoError(t, err)
+	proxies, err := limit.ParseProxies(trusted)
+	require.NoError(t, err)
 	rooms := room.NewService(db)
 	hub := ws.NewHub(authSvc, rooms, crdt.NewLog(db))
-	srv := httptest.NewServer(NewHandler(authSvc, rooms, hub).Router())
+	srv := httptest.NewServer(NewHandler(authSvc, rooms, hub, proxies).Router())
 	t.Cleanup(func() {
 		hub.Shutdown()
 		srv.Close()
@@ -62,15 +66,17 @@ func start(t *testing.T, path string) *server {
 }
 
 func newServer(t *testing.T) *server {
-	return start(t, filepath.Join(t.TempDir(), "test.db"))
+	return start(t, filepath.Join(t.TempDir(), "test.db"), "127.0.0.1")
 }
 
-// user is a signed-in account.
+// user is a signed-in account in one browser.
 type user struct {
 	s       *server
 	ID      string
 	Token   string
 	Refresh string
+	Device  string // cookie
+	Address string // as a proxy would tell it
 }
 
 func (s *server) register(name string) *user {
@@ -100,9 +106,18 @@ func (u *user) call(method, path string, body, result any) int {
 	if u.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+u.Token)
 	}
+	if u.Device != "" {
+		req.AddCookie(&http.Cookie{Name: "device", Value: u.Device})
+	}
+	if u.Address != "" {
+		req.Header.Set("X-Forwarded-For", u.Address)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(u.s.t, err)
 	defer resp.Body.Close()
+	for _, cookie := range resp.Cookies() {
+		u.Device = cookie.Value
+	}
 	if result != nil {
 		require.NoError(u.s.t, json.NewDecoder(resp.Body).Decode(result))
 	}
@@ -326,7 +341,7 @@ func TestPublicRoomIsReadOnlyForVisitors(t *testing.T) {
 
 func TestEditingTogether(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
-	s := start(t, path)
+	s := start(t, path, "")
 	alice, bob := s.register("alice"), s.register("bob")
 	r, doc := alice.newRoom(false)
 	bob.joinAs(alice, r.ID, "editor")
@@ -356,7 +371,7 @@ func TestEditingTogether(t *testing.T) {
 	assert.Equal(t, websocket.CloseGoingAway, a.closed())
 	require.NoError(t, s.db.Close())
 
-	s2 := start(t, path)
+	s2 := start(t, path, "")
 	again := &user{s: s2, Token: alice.Token}
 	assert.Equal(t, "sync u1+u2,u3", again.open(doc.ID).next())
 }

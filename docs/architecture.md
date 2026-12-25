@@ -42,11 +42,33 @@ The exact messages are described at the top of [`backend/internal/ws/hub.go`](..
 | Visitor of a public room | yes, without the member list | no | no |
 | Everyone else | the room looks as if it did not exist | no | no |
 
-All checks are in `internal/room`, used by the REST API and the WebSocket. When rights end (member removed, room made private or deleted) open connections are closed at once.
+All checks are in `internal/room`, used by the REST API and the WebSocket. When rights end (member removed, room made private or deleted) open connections are closed at once, and the page says why the document is gone. The others may still see the name of that person for up to 30 seconds, as after a lost connection. A page without an open document has no connection; it asks every five seconds.
 
 ## Accounts
 
-Passwords are stored as bcrypt hashes. Signing in gives an access token (24 hours) and a refresh token (7 days), both signed with a key that is created on first start and kept in the database, or with `JWT_SECRET` if set. Tokens cannot be revoked one by one: changing the key signs everybody out.
+Passwords are stored as bcrypt hashes. Signing in starts a session, a row in the database, and gives an access token (24 hours) and a refresh token (7 days, renewed with use). Both are signed with a key that is created on first start and kept in the database, or with `JWT_SECRET` if set, and both are only valid while the session exists.
+
+Changing the password needs the current one. It ends all sessions of the user and closes their WebSockets, also those of the browser that asks, because somebody else may have copied its tokens. That browser gets a new session in the answer and connects again. "Sign out" only makes the browser forget its tokens.
+
+### Attempts
+
+Each limit allows some attempts at once and then one per interval. The wait for the next attempt is never longer than one interval, however many were refused before.
+
+| | counted by | at once | then one per |
+|---|---|---|---|
+| Sign in, wrong passwords only | address | 20 | 30 seconds |
+| | address and account | 5 | minute |
+| | account, all unknown browsers together | 100 | 15 seconds |
+| | known browser | 5 | minute |
+| Sign up | address | 20 | 3 minutes |
+| | email address | 5 | 15 seconds |
+| Change password, wrong current password | session | 5 | minute |
+
+A limit per account alone would be a tool for locking people out: whoever sends enough wrong passwords for an email address uses up the attempts of its owner. Therefore a browser that has signed in to the account before is known by a cookie and has attempts of its own, which nobody else can use up. The cookie gives no access, and it is worth nothing after the password was changed. Sessions that exist are never affected.
+
+What remains: while somebody tries passwords from many addresses at the same time, the owner may have to try several times to sign in with a browser that is new to the account. The same is true for a new browser that shares its address with the attacker.
+
+An IPv6 address counts by its /64 network, because one customer gets at least that many. The counters are in memory and start again with the server. Which address counts behind a proxy is described in the [README](../README.md#behind-a-proxy).
 
 ## Limits
 
