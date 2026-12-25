@@ -67,7 +67,7 @@ Attempts to sign in are counted by address, so the server has to know the addres
 make test
 ```
 
-The Go tests start the complete server and check accounts, recovery codes, the limits for attempts, rights and editing over real WebSockets, including a restart. The frontend tests check the synchronisation (offline changes on both sides, compaction, expired tokens), changing the password, the pages for the recovery code, and what a page shows when somebody else deletes the document or the room.
+The Go tests start the complete server and check accounts, recovery codes, the limits for attempts, rights, invite links and editing over real WebSockets, including a restart. The frontend tests check the synchronisation (offline changes on both sides, dead connections, compaction, expired tokens), undo, the preview, the question before unsaved text is lost, changing the password, the pages for the recovery code, and what a page shows when somebody else changes or deletes a document or the room.
 
 ## Where things are
 
@@ -90,6 +90,7 @@ deployments/              Docker files
 ## What it does not do
 
 - One server process only, see [Limits](docs/architecture.md#limits)
+- A document can have at most 4 MB of text
 - The server sends no email: addresses are not verified, and a forgotten password can only be replaced with the recovery code
 - No HTTPS of its own. Put a proxy with HTTPS in front before opening it to the internet
 - Attempts are only limited for signing in, signing up, recovery codes and the current password, not for other requests
