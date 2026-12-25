@@ -5,6 +5,7 @@ import { afterEach, expect, it } from 'vitest'
 import { createApp, type App } from 'vue'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { api, readSession, saveSession } from '@/api'
+import appRouter from '@/router'
 import Sidebar from './Sidebar.vue'
 
 let app: App
@@ -43,4 +44,9 @@ it('signs out only when the page may be left', async () => {
   await signOut()
   expect(readSession()).toBeNull()
   expect(page.textContent).toBe('LOGIN')
+})
+
+it('has the sign-in page at hand, so that signing out works without a connection', () => {
+  // A page that still has to be loaded is a function.
+  expect(typeof appRouter.resolve('/login').matched[0].components!.default).toBe('object')
 })
