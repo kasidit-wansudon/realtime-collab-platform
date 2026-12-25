@@ -50,6 +50,20 @@ Passwords are stored as bcrypt hashes. Signing in starts a session, a row in the
 
 Changing the password needs the current one. It ends all sessions of the user and closes their WebSockets, also those of the browser that asks, because somebody else may have copied its tokens. That browser gets a new session in the answer and connects again. "Sign out" only makes the browser forget its tokens.
 
+### Recovery code
+
+The way back in without the password, because no email is sent. A code has 100 random bits, written as 20 characters without I, L, O and U; small letters, spaces and O for 0 are understood. 100 bits cannot be guessed, so the table `recovery_codes` has a plain SHA-256 hash of it. The code itself is only in the answer that creates it, and the page does not store it.
+
+| Request | needs | result |
+|---|---|---|
+| `POST /api/auth/register` | | the account and its first code |
+| `POST /api/auth/recover` | email address, code, new password | new password, all sessions and WebSockets of the user end, a new session, the next code |
+| `POST /api/auth/recovery-code` | a session and the current password | a new code, the one before stops working |
+
+An unknown address, a wrong code and a used code get the same answer. The code is checked again in the transaction that replaces it, so only one of two requests at the same time can use it. A session, or a new code, is only created while the password that was checked is still the current one; somebody who knows the old password and is signing in during a recovery gets nothing.
+
+Changing the password keeps the code. Somebody who knew the old password could have made one of their own, so the page then shows when the code was made and offers a new one.
+
 ### Attempts
 
 Each limit allows some attempts at once and then one per interval. The wait for the next attempt is never longer than one interval, however many were refused before.
@@ -62,9 +76,14 @@ Each limit allows some attempts at once and then one per interval. The wait for 
 | | known browser | 5 | minute |
 | Sign up | address | 20 | 3 minutes |
 | | email address | 5 | 15 seconds |
-| Change password, wrong current password | session | 5 | minute |
+| Recovery code, wrong codes only | address | 20 | 30 seconds |
+| | address and account | 5 | minute |
+| | known browser | 5 | minute |
+| Current password, to change it or for a new code | session | 5 | minute |
 
 A limit per account alone would be a tool for locking people out: whoever sends enough wrong passwords for an email address uses up the attempts of its owner. Therefore a browser that has signed in to the account before is known by a cookie and has attempts of its own, which nobody else can use up. The cookie gives no access, and it is worth nothing after the password was changed. Sessions that exist are never affected.
+
+Recovery codes are counted apart from passwords, because whoever needs one has often used up the attempts to sign in. They have no limit per account: it would not make a code of 100 random bits any safer, and could only keep the owner out.
 
 What remains: while somebody tries passwords from many addresses at the same time, the owner may have to try several times to sign in with a browser that is new to the account. The same is true for a new browser that shares its address with the attacker.
 

@@ -16,6 +16,7 @@ Portfolio project, started in March 2026 and completed in December 2026. It work
 - Public rooms that everyone with an account can read
 - Live Markdown preview, saved versions that can be restored
 - Repeated attempts to sign in are slowed down; changing the password signs out all other browsers
+- A recovery code, shown once after signing up, opens the account again when the password is forgotten
 - Works on phones and computers
 
 ## Run it
@@ -46,6 +47,12 @@ To see it work, open a room in one browser window, click "Share", and open the l
 | `TRUSTED_PROXIES` | nobody      | addresses or networks of the proxies in front, separated by commas, see below |
 | `ENV`        |                  | `production` writes logs as JSON                                 |
 
+## Forgotten password
+
+The server sends no email. Instead everybody gets a recovery code of 20 letters and numbers after signing up. "Forgot your password?" on the sign-in page takes the email address, this code and a new password. It signs out all other browsers and shows the next code, because each code works once.
+
+The code is shown only at that moment; the server keeps just a hash. "Account" in the menu makes a new one, which needs the current password. Accounts from before there were codes get a hint to make one. Whoever has neither password nor code cannot be let in again.
+
 ## Behind a proxy
 
 Attempts to sign in are counted by address, so the server has to know the address of the visitor. By default it takes the one that connects and ignores the `X-Forwarded-For` header, because every visitor can send one.
@@ -60,14 +67,14 @@ Attempts to sign in are counted by address, so the server has to know the addres
 make test
 ```
 
-The Go tests start the complete server and check accounts, the limits for attempts, rights and editing over real WebSockets, including a restart. The frontend tests check the synchronisation (offline changes on both sides, compaction, expired tokens), changing the password, and what a page shows when somebody else deletes the document or the room.
+The Go tests start the complete server and check accounts, recovery codes, the limits for attempts, rights and editing over real WebSockets, including a restart. The frontend tests check the synchronisation (offline changes on both sides, compaction, expired tokens), changing the password, the pages for the recovery code, and what a page shows when somebody else deletes the document or the room.
 
 ## Where things are
 
 ```
 backend/cmd/server        start and shutdown
 backend/internal/api      REST routes
-backend/internal/auth     accounts and tokens
+backend/internal/auth     accounts, tokens, recovery codes
 backend/internal/limit    limits for attempts, address of the visitor
 backend/internal/room     rooms, documents, versions and who may do what
 backend/internal/ws       WebSocket hub, description of the messages
@@ -83,9 +90,9 @@ deployments/              Docker files
 ## What it does not do
 
 - One server process only, see [Limits](docs/architecture.md#limits)
-- Email addresses are not verified and forgotten passwords cannot be reset, because the server sends no email
+- The server sends no email: addresses are not verified, and a forgotten password can only be replaced with the recovery code
 - No HTTPS of its own. Put a proxy with HTTPS in front before opening it to the internet
-- Attempts are only limited for signing in, signing up and changing the password, not for other requests
+- Attempts are only limited for signing in, signing up, recovery codes and the current password, not for other requests
 - No file uploads, no comments, no sign-in with Google
 
 ## License
