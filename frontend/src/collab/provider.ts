@@ -9,6 +9,8 @@ const SYNC = 2
 const STORED = 3
 const JOINED = 4
 
+const OPEN = 1 // WebSocket.OPEN
+
 const CLOSE_UNAUTHORIZED = 4401
 const CLOSE_FORBIDDEN = 4403
 const CLOSE_NOT_FOUND = 4404
@@ -189,7 +191,7 @@ export class CollabProvider {
   }
 
   private sendAwareness(clients: number[]) {
-    if (this.synced) this.ws?.send(withHeader(AWARENESS, encodeAwarenessUpdate(this.options.awareness, clients)))
+    if (this.synced && this.ws?.readyState === OPEN) this.ws.send(withHeader(AWARENESS, encodeAwarenessUpdate(this.options.awareness, clients)))
   }
 
   private onDocUpdate = (update: Uint8Array, origin: unknown) => {

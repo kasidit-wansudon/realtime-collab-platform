@@ -62,6 +62,9 @@ class FakeSocket {
   onmessage?: (e: { data: ArrayBuffer }) => void
   onclose?: (e: { code: number }) => void
   private open = false
+  get readyState() {
+    return this.open ? 1 : 3
+  }
 
   constructor() {
     setTimeout(() => {

@@ -6,7 +6,7 @@ import type { Invite, Room, RoomMember } from '@/types'
 import ModalDialog from './ModalDialog.vue'
 
 const props = defineProps<{ room: Room }>()
-const emit = defineEmits<{ close: []; left: [] }>()
+const emit = defineEmits<{ close: []; leaving: [now: boolean]; left: [] }>()
 
 const auth = useAuthStore()
 const members = ref<RoomMember[]>([])
@@ -44,18 +44,30 @@ async function copyLink() {
   }
 }
 
+/** Ends the user's own access. The server closes the open document before it answers. */
+async function leave(path: string) {
+  emit('leaving', true)
+  try {
+    await api.delete(path)
+  } catch (e) {
+    emit('leaving', false)
+    throw e
+  }
+  emit('left')
+}
+
 async function remove(member: RoomMember) {
   const self = member.user_id === auth.user?.id
   if (!confirm(self ? `Leave the room "${props.room.name}"?` : `Remove ${member.name} from this room?`)) return
-  await api.delete(`/rooms/${props.room.id}/members/${member.user_id}`)
-  if (self) emit('left')
-  else await loadMembers()
+  const path = `/rooms/${props.room.id}/members/${member.user_id}`
+  if (self) return leave(path)
+  await api.delete(path)
+  await loadMembers()
 }
 
 async function deleteRoom() {
   if (!confirm(`Delete the room "${props.room.name}" with all its documents? This cannot be undone.`)) return
-  await api.delete(`/rooms/${props.room.id}`)
-  emit('left')
+  await leave(`/rooms/${props.room.id}`)
 }
 </script>
 
